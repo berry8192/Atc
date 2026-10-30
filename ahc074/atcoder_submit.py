@@ -5,7 +5,7 @@ oj submit は問題ページのパースに失敗することがある (AHC074: 
 これは oj の Cookie (aclogin で登録した REVEL_SESSION) を使い、提出フォームへ直接 POST する。
 
 使い方:
-  python3 atcoder_submit.py submit ahc074 ahc074_a ahc074/00_base.cc [--lang 6017]
+  python3 atcoder_submit.py submit ahc074 ahc074_a 00_base.cc [--lang 6017]
   python3 atcoder_submit.py status ahc074 [-n 5]     # 自分の最近の提出一覧
   python3 atcoder_submit.py langs ahc074             # 言語 ID 一覧 (C++/Rust/Python)
 

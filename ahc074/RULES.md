@@ -26,6 +26,6 @@ https://info.atcoder.jp/entry/long-ahc-llm-rules-ja
 ## 環境・運用
 
 - TL 2秒、AtCoder の言語は C++23（ローカルは g++ 9.4 → `-std=c++17` で書く）
-- 提出: `oj submit https://atcoder.jp/contests/ahc074/tasks/ahc074_a X.cc --language <C++23のID>`（終了 11/9 19:00 が近づいてから）
-- 進め方: `../AHC_PROCESS.md`、ログ: `LOG.md`
-- テスト: `bash test.sh NN_x.cc [seeds] [par]`、分析: `python3 analyze.py [--diff A B] [--feat]`
+- 提出: `python3 atcoder_submit.py submit ahc074 ahc074_a X.cc`（C++23 GCC = 6017。oj submit はページのパースで落ちる。提出は終了 11/9 19:00 が近づいてから、間隔30分以上）
+- 進め方: `AHC_PROCESS.md`、ログ: `LOG.md`
+- テスト: `bash test.sh NN_x.cc [seeds] [par]`、分析: `python3 analyze.py [--diff A B] [--feat] [--html]`

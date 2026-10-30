@@ -1,6 +1,6 @@
 # AHC074 行動ログ
 
-書式は `../AHC_PROCESS.md` の「4. 行動ログ」を参照。
+書式は `AHC_PROCESS.md` の「4. 行動ログ」を参照。
 
 ## 2026-10-31 12:00頃  [プロセス] 開始・進め方決定
 - With AI 部門で参加。ルールリンクは `RULES.md`
@@ -20,11 +20,11 @@
 
 ## 2026-10-31  [調査] AHC 参加記・ツール・AI 活用・手法の知見収集（実行中）
 - 4 テーマ（上位者のプロセス / テスト・分析ツール / AI 活用 / 手法ツールボックス）で調査
-- 結果は `../reports/`、`AHC_PROCESS.md` に反映予定
+- 結果は `reports/`、`AHC_PROCESS.md` に反映予定
 
 ## 2026-10-31 04:10  [実装/提出] C++ 移植・初提出・HTML 分析
 - `00_base.py` を `00_base.cc` に移植（ローカル 100 seed で .py と完全一致）→ 提出 AC 1,637,876（50ケース、.py 版と同点）
   - https://atcoder.jp/contests/ahc074/submissions/80484715
-- `oj submit` が問題ページのメモリ制限パースで AssertionError → `../atcoder_submit.py`（oj Cookie で直接 POST）を作成して提出
+- `oj submit` が問題ページのメモリ制限パースで AssertionError → `atcoder_submit.py`（oj Cookie で直接 POST）を作成して提出
 - 分析を HTML 化: `python3 analyze.py --html` → `test_results/report.html`（ヘッドレス Chromium でライト/ダーク表示確認済み）
 - [プロセス改善] 公式告知を確認: 提出間隔30分以上、With AI 部門は終了後1週間以内の解説投稿が GP30 条件 → RULES.md / AHC_PROCESS.md に反映

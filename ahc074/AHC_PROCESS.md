@@ -3,6 +3,10 @@
 コンテストをまたいで再利用する手順書。コンテスト中に気づいた改善はここへ直接反映し、
 変更理由は各コンテストの `LOG.md` に「プロセス改善」として残す。
 
+- **ファイルはすべて `ahcXXX/` 配下に作る**（リポジトリ直下には置かない）。
+  次のコンテストでは前回の `ahcXXX/` から `AHC_PROCESS.md` / `test.sh` / `analyze.py` /
+  `report_template.html` / `atcoder_submit.py` をコピーして始める
+
 - 初版: AHC074 (2026-10-31)
 - 改訂履歴は末尾
 
@@ -26,7 +30,7 @@
 3. git: `ahcXXX` ブランチを切る（push 厳禁）
 4. 公式ツール: zip を人間が DL（auto mode では外部コードDLが拒否される）→ `external_tools/` に展開
    → `cargo build -r`（gen / tester / vis）
-5. `test.sh` / `analyze.py` を前回コンテストからコピーして問題に合わせる
+5. `test.sh` / `analyze.py` / `report_template.html` / `atcoder_submit.py` を前回の `ahcXXX/` からコピーして問題に合わせる
    - reactive 問題: tester 経由で実行、スコアは tester の stderr `Score = N`
    - 非 reactive: `vis in out` の stdout からスコア
 6. 提出環境: `oj`（`pip install online-judge-tools aclogin` → ブラウザの `REVEL_SESSION` を `aclogin --tools oj` で登録）
@@ -94,3 +98,4 @@
 
 - 2026-10-31 (AHC074): 初版。test.sh 並列化・best.txt・analyze.py（疑似順位スコア）を導入
 - 2026-10-31 (AHC074): HTML レポート、atcoder_submit.py（oj のパース失敗回避）、提出間隔・With AI 解説義務を追記
+- 2026-10-31 (AHC074): 作成物はすべて `ahcXXX/` 配下に置く方針に変更（ユーザー指示）
