@@ -10,6 +10,7 @@ NUM=${2:-100}
 PAR=${3:-10}
 cd "$(dirname "$0")"
 NAME=$(basename "${SRC%.*}")
+[ "${SRC##*.}" = py ] && NAME="${NAME}_py"
 mkdir -p bin test_results
 case "$SRC" in
     *.cc)

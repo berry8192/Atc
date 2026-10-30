@@ -9,6 +9,7 @@ test_results/<name>_<YYYYmmddHHMMSS>/scores.txt  (各行: seed score time [E=.. 
   python3 analyze.py --all-runs          # 同じ作戦の過去 run も全部並べる
   python3 analyze.py --diff A B          # A と B の seed ごと比較 (A 視点で負けた seed を列挙)
   python3 analyze.py --feat [names...]   # 入力特徴量とスコア(ベスト比)の相関
+  python3 analyze.py --html              # test_results/report.html を生成 (ブラウザで開く)
 
 指標:
   avg     : 共通 seed での平均絶対スコア
@@ -18,6 +19,8 @@ test_results/<name>_<YYYYmmddHHMMSS>/scores.txt  (各行: seed score time [E=.. 
   E>0     : 誤りのあった seed 数 / 合計 E
 """
 import argparse
+import datetime
+import json
 import math
 import os
 import re
@@ -207,17 +210,67 @@ def feat(runs, sel, best):
             print("  %-16s %+.3f" % (k, spearman([x[0][k] for x in rows], [x[1] for x in rows])))
 
 
+def load_features(seeds):
+    """features() の結果を test_results/features.json にキャッシュ (入力ファイルの mtime で無効化)"""
+    cf = os.path.join(RES, "features.json")
+    try:
+        cache = json.load(open(cf))
+    except (OSError, ValueError):
+        cache = {}
+    out, dirty = {}, False
+    for s in seeds:
+        path = os.path.join(IN_DIR, "%04d.txt" % s)
+        if not os.path.isfile(path):
+            continue
+        mt = os.path.getmtime(path)
+        c = cache.get(str(s))
+        if not c or c["mtime"] != mt:
+            c = {"mtime": mt, "f": features(s)}
+            cache[str(s)] = c
+            dirty = True
+        if c["f"]:
+            out[s] = c["f"]
+    if dirty:
+        json.dump(cache, open(cf, "w"))
+    return out
+
+
+def html(runs, best, latest):
+    data = {
+        "generated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "runs": [
+            {"id": d, "name": r["name"], "stamp": r["stamp"],
+             "seeds": {s: [v["score"], v["time"], v["E"], v["T"]] for s, v in r["seeds"].items()}}
+            for d, r in sorted(runs.items(), key=lambda x: x[1]["stamp"])
+        ],
+        "best": best,
+        "latest": latest,
+        "features": load_features(sorted({s for r in runs.values() for s in r["seeds"]})),
+    }
+    tpl = open(os.path.join(ROOT, "report_template.html"), encoding="utf-8").read()
+    js = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
+    out = os.path.join(RES, "report.html")
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(tpl.replace("/*__DATA__*/null", js))
+    print("wrote", out)
+    print("open: explorer.exe \"$(wslpath -w %s)\"" % out)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("runs", nargs="*")
     ap.add_argument("--all-runs", action="store_true")
     ap.add_argument("--diff", nargs=2, metavar=("A", "B"))
     ap.add_argument("--feat", action="store_true")
+    ap.add_argument("--html", action="store_true")
     args = ap.parse_args()
     runs = load_runs()
     if not runs:
         sys.exit("no runs in %s" % RES)
     best = load_best()
+    if args.html:
+        html(runs, best, select(runs, [], False))
+        return
     if args.diff:
         a, b = select(runs, args.diff, False)
         diff(runs, a, b)

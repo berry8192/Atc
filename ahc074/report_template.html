@@ -1,0 +1,500 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Score Analysis</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f7; --surface-1: #fcfcfb;
+  --text-primary: #0b0b0b; --text-secondary: #52514e; --muted: #898781;
+  --grid: #e1e0d9; --axis: #c3c2b7; --border: rgba(11,11,11,0.10);
+  --series-1: #2a78d6; --win: #2a78d6; --lose: #e34948; --neutral: #f0efec;
+  --hover: rgba(42,120,214,0.08);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --page: #0d0d0d; --surface-1: #1a1a19;
+    --text-primary: #f0efec; --text-secondary: #c3c2b7; --muted: #898781;
+    --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10);
+    --series-1: #3987e5; --win: #3987e5; --lose: #e66767; --neutral: #383835;
+    --hover: rgba(57,135,229,0.12);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0d0d0d; --surface-1: #1a1a19;
+  --text-primary: #f0efec; --text-secondary: #c3c2b7; --muted: #898781;
+  --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10);
+  --series-1: #3987e5; --win: #3987e5; --lose: #e66767; --neutral: #383835;
+  --hover: rgba(57,135,229,0.12);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--page); color: var(--text-primary);
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 1200px; margin: 0 auto; padding: 24px 16px 64px; }
+h1 { font-size: 20px; margin: 0 0 4px; }
+h2 { font-size: 15px; margin: 0 0 4px; }
+.sub { color: var(--text-secondary); font-size: 12px; margin: 0 0 12px; }
+.card {
+  background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px;
+  padding: 16px; margin: 16px 0; overflow-x: auto;
+}
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { padding: 4px 8px; text-align: right; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th { color: var(--text-secondary); font-weight: 600; cursor: pointer; user-select: none; position: sticky; top: 0; background: var(--surface-1); }
+th:first-child, td:first-child, th.l, td.l { text-align: left; }
+tr:hover td { background: var(--hover); }
+.controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 0 0 8px; }
+select, button, input[type=number] {
+  font: inherit; color: var(--text-primary); background: var(--surface-1);
+  border: 1px solid var(--axis); border-radius: 6px; padding: 3px 8px; max-width: 100%;
+}
+.stat { display: flex; flex-wrap: wrap; gap: 24px; margin: 4px 0 8px; }
+.stat div { display: flex; flex-direction: column; }
+.stat b { font-size: 18px; }
+.stat span { color: var(--text-secondary); font-size: 12px; }
+svg { display: block; width: 100%; overflow: visible; }
+svg text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+svg .grid { stroke: var(--grid); stroke-width: 1; }
+svg .axis { stroke: var(--axis); stroke-width: 1; }
+svg .line { stroke: var(--series-1); stroke-width: 2; fill: none; }
+svg .dot { fill: var(--series-1); stroke: var(--surface-1); stroke-width: 2; }
+svg .dot-faint { fill: var(--series-1); fill-opacity: 0.55; }
+svg .win { fill: var(--win); }
+svg .lose { fill: var(--lose); }
+svg .hit { fill: transparent; cursor: pointer; }
+svg .hit:hover + .mark, svg .mark.hl { stroke: var(--text-primary); stroke-width: 1.5; }
+svg .lbl { fill: var(--text-secondary); }
+#tip {
+  position: fixed; pointer-events: none; z-index: 10; display: none;
+  background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 10px; font-size: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+  font-variant-numeric: tabular-nums; max-width: 320px;
+}
+#tip b { font-size: 13px; }
+#tip .k { color: var(--text-secondary); }
+.muted { color: var(--muted); }
+.scroll { max-height: 420px; overflow-y: auto; }
+.pos { color: var(--lose); } .neg { color: var(--win); }
+</style>
+</head>
+<body>
+<main>
+  <h1>スコア分析</h1>
+  <p class="sub" id="meta"></p>
+
+  <div class="card">
+    <h2>作戦一覧</h2>
+    <p class="sub">チェックした run 同士で疑似順位スコア（本番と同じ式 1 − (n_lose + 0.5·n_tie)/n の平均 ×100）を計算します。
+      rel = mean(best/score)×100（best = 過去全 run の seed ごと最良）。avg・rank は選択 run の共通 seed で計算。列見出しでソート。</p>
+    <div class="controls">
+      <button id="selLatest">各作戦の最新のみ</button>
+      <button id="selAll">全 run</button>
+      <button id="selNone">解除</button>
+      <span class="muted" id="commonInfo"></span>
+    </div>
+    <div class="scroll"><table id="summary"></table></div>
+  </div>
+
+  <div class="card">
+    <h2>rel の推移（全 run、時系列）</h2>
+    <p class="sub">各 run のベスト比 rel（高いほど良い、100 = 全 seed で過去ベストタイ）。</p>
+    <div id="progress"></div>
+  </div>
+
+  <div class="card">
+    <h2>2 作戦の seed ごと比較</h2>
+    <div class="controls">
+      <label>A <select id="selA"></select></label>
+      <label>B <select id="selB"></select></label>
+    </div>
+    <div class="stat" id="diffStat"></div>
+    <p class="sub">棒 = A/B − 1（%）を seed ごとに小さい順。<span class="neg">青 = A の勝ち</span>（スコアが小さい）、<span class="pos">赤 = A の負け</span>。</p>
+    <div id="diffChart"></div>
+  </div>
+
+  <div class="card">
+    <h2>score / best の分布（選択 run）</h2>
+    <p class="sub">1 行 = 1 run、点 = 1 seed。1.00 に近いほど良い。</p>
+    <div id="strip"></div>
+  </div>
+
+  <div class="card">
+    <h2>入力特徴量との関係</h2>
+    <div class="controls">
+      <label>run <select id="featRun"></select></label>
+      <label>特徴量 <select id="featKey"></select></label>
+      <span class="muted" id="featCorr"></span>
+    </div>
+    <div id="featChart"></div>
+  </div>
+
+  <div class="card">
+    <h2>seed 別テーブル（A vs B）</h2>
+    <div class="scroll"><table id="seedTable"></table></div>
+  </div>
+</main>
+<div id="tip"></div>
+<script>
+const DATA = /*__DATA__*/null;
+
+// ---------- helpers ----------
+const $ = (id) => document.getElementById(id);
+const NS = "http://www.w3.org/2000/svg";
+function el(tag, attrs = {}, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function txt(parent, x, y, s, attrs = {}) {
+  const t = el("text", Object.assign({ x, y }, attrs), parent);
+  t.textContent = s;
+  return t;
+}
+function niceTicks(lo, hi, n = 5) {
+  if (!isFinite(lo) || !isFinite(hi)) return [];
+  if (lo === hi) { lo -= 1; hi += 1; }
+  const step0 = (hi - lo) / n, mag = Math.pow(10, Math.floor(Math.log10(step0)));
+  const step = [1, 2, 5, 10].map((m) => m * mag).find((s) => s >= step0);
+  const out = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(10));
+  return out;
+}
+const fmt = (v, d = 1) => (v == null || !isFinite(v)) ? "–" : v.toLocaleString("ja-JP", { minimumFractionDigits: d, maximumFractionDigits: d });
+const tip = $("tip");
+function showTip(ev, rows) {
+  tip.replaceChildren();
+  rows.forEach(([k, v], i) => {
+    const div = document.createElement("div");
+    const b = document.createElement(i === 0 ? "b" : "span");
+    b.textContent = v;
+    const s = document.createElement("span");
+    s.className = "k";
+    s.textContent = k ? k + " " : "";
+    div.append(s, b);
+    tip.appendChild(div);
+  });
+  tip.style.display = "block";
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  let x = ev.clientX + 14, y = ev.clientY + 14;
+  if (x + w > innerWidth - 8) x = ev.clientX - w - 14;
+  if (y + h > innerHeight - 8) y = ev.clientY - h - 14;
+  tip.style.left = x + "px"; tip.style.top = y + "px";
+}
+const hideTip = () => (tip.style.display = "none");
+
+// ---------- data ----------
+const runs = DATA.runs;                    // [{id,name,stamp,seeds:{seed:[score,time,E,T]}}]
+const byId = Object.fromEntries(runs.map((r) => [r.id, r]));
+const best = DATA.best;                    // {seed: score}
+const feats = DATA.features || {};         // {seed: {key: val}}
+let selected = new Set(DATA.latest);
+const valid = (r, s) => r.seeds[s] && r.seeds[s][0] > 0;
+const stampStr = (s) => `${s.slice(4, 6)}/${s.slice(6, 8)} ${s.slice(8, 10)}:${s.slice(10, 12)}`;
+$("meta").textContent = `生成: ${DATA.generated}  /  run 数 ${runs.length}  /  best 登録 seed ${Object.keys(best).length}`;
+
+function relOf(r, seeds) {
+  const v = seeds.filter((s) => valid(r, s) && best[s]).map((s) => best[s] / r.seeds[s][0]);
+  return v.length ? 100 * v.reduce((a, b) => a + b, 0) / v.length : NaN;
+}
+
+// ---------- summary ----------
+let sortKey = "stamp", sortDir = 1;
+function renderSummary() {
+  const sel = runs.filter((r) => selected.has(r.id));
+  let common = null;
+  for (const r of sel) {
+    const ks = new Set(Object.keys(r.seeds));
+    common = common ? new Set([...common].filter((k) => ks.has(k))) : ks;
+  }
+  common = common ? [...common] : [];
+  $("commonInfo").textContent = sel.length ? `選択 ${sel.length} run / 共通 seed ${common.length}` : "run を選択してください";
+  const rank = {};
+  sel.forEach((r) => (rank[r.id] = 0));
+  for (const s of common) {
+    const sc = sel.map((r) => (valid(r, s) ? r.seeds[s][0] : Infinity));
+    sel.forEach((r, i) => {
+      let lose = 0, tie = -1;
+      sc.forEach((x) => { if (x < sc[i]) lose++; else if (x === sc[i]) tie++; });
+      rank[r.id] += 1 - (lose + 0.5 * tie) / sel.length;
+    });
+  }
+  const rows = runs.map((r) => {
+    const all = Object.keys(r.seeds);
+    const isSel = selected.has(r.id);
+    const seeds = isSel && common.length ? common : all;
+    const ok = seeds.filter((s) => valid(r, s));
+    const es = seeds.map((s) => r.seeds[s][2]).filter((e) => e);
+    return {
+      id: r.id, name: r.name, stamp: r.stamp, sel: isSel, n: all.length,
+      avg: ok.length ? ok.reduce((a, s) => a + r.seeds[s][0], 0) / ok.length : NaN,
+      rank: isSel && common.length ? 100 * rank[r.id] / common.length : NaN,
+      rel: relOf(r, seeds),
+      eSeeds: es.length, eSum: es.reduce((a, b) => a + b, 0),
+      maxT: Math.max(...seeds.map((s) => r.seeds[s][1])),
+      fail: seeds.length - ok.length,
+    };
+  });
+  rows.sort((a, b) => {
+    const x = a[sortKey], y = b[sortKey];
+    if (typeof x === "string") return sortDir * x.localeCompare(y);
+    return sortDir * ((isNaN(x) ? Infinity : x) - (isNaN(y) ? Infinity : y));
+  });
+  const cols = [
+    ["sel", "", "l"], ["name", "作戦", "l"], ["stamp", "実行", "l"], ["n", "seeds"], ["avg", "avg ↓"],
+    ["rank", "rank ↑"], ["rel", "rel ↑"], ["eSeeds", "E>0 seeds"], ["eSum", "ΣE"], ["maxT", "max time"], ["fail", "fail"],
+  ];
+  const t = $("summary");
+  t.replaceChildren();
+  const hr = t.insertRow();
+  for (const [k, label, cls] of cols) {
+    const th = document.createElement("th");
+    th.textContent = label + (sortKey === k ? (sortDir > 0 ? " ▲" : " ▼") : "");
+    if (cls) th.className = cls;
+    th.onclick = () => { if (sortKey === k) sortDir = -sortDir; else { sortKey = k; sortDir = (k === "rank" || k === "rel") ? -1 : 1; } renderSummary(); };
+    hr.appendChild(th);
+  }
+  for (const r of rows) {
+    const tr = t.insertRow();
+    const cb = document.createElement("input");
+    cb.type = "checkbox"; cb.checked = r.sel;
+    cb.onchange = () => { cb.checked ? selected.add(r.id) : selected.delete(r.id); renderAll(); };
+    const c0 = tr.insertCell(); c0.appendChild(cb); c0.className = "l";
+    const vals = [r.name, stampStr(r.stamp), r.n, fmt(r.avg), fmt(r.rank, 2), fmt(r.rel, 2),
+      r.eSeeds, r.eSum, fmt(r.maxT, 2) + "s", r.fail];
+    vals.forEach((v, i) => { const c = tr.insertCell(); c.textContent = v; if (i < 2) c.className = "l"; });
+  }
+}
+
+// ---------- progress (single series line) ----------
+function renderProgress() {
+  const box = $("progress");
+  box.replaceChildren();
+  const pts = [...runs].sort((a, b) => a.stamp.localeCompare(b.stamp))
+    .map((r) => ({ r, v: relOf(r, Object.keys(r.seeds)) })).filter((p) => isFinite(p.v));
+  if (!pts.length) { box.textContent = "データなし"; return; }
+  const W = box.clientWidth || 800, H = 240, m = { l: 48, r: 16, t: 12, b: 28 };
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H }, box);
+  const vs = pts.map((p) => p.v);
+  let lo = Math.min(...vs), hi = Math.max(...vs, 100);
+  const pad = (hi - lo) * 0.1 || 1; lo -= pad; hi += pad;
+  const x = (i) => m.l + (pts.length === 1 ? (W - m.l - m.r) / 2 : i * (W - m.l - m.r) / (pts.length - 1));
+  const y = (v) => m.t + (hi - v) / (hi - lo) * (H - m.t - m.b);
+  for (const tv of niceTicks(lo, hi)) {
+    el("line", { x1: m.l, x2: W - m.r, y1: y(tv), y2: y(tv), class: "grid" }, svg);
+    txt(svg, m.l - 6, y(tv) + 4, fmt(tv, 1), { "text-anchor": "end" });
+  }
+  el("line", { x1: m.l, x2: W - m.r, y1: H - m.b, y2: H - m.b, class: "axis" }, svg);
+  el("path", { d: pts.map((p, i) => (i ? "L" : "M") + x(i) + "," + y(p.v)).join(""), class: "line" }, svg);
+  const step = Math.max(1, Math.ceil(pts.length / Math.floor((W - m.l - m.r) / 90)));
+  pts.forEach((p, i) => {
+    if (i % step === 0) txt(svg, x(i), H - m.b + 16, stampStr(p.r.stamp), { "text-anchor": i === 0 ? "start" : i === pts.length - 1 ? "end" : "middle" });
+    const hit = el("circle", { cx: x(i), cy: y(p.v), r: 12, class: "hit" }, svg);
+    el("circle", { cx: x(i), cy: y(p.v), r: 4, class: "dot mark" }, svg);
+    hit.addEventListener("pointermove", (ev) => showTip(ev, [["rel", fmt(p.v, 2)], ["", p.r.name], ["", stampStr(p.r.stamp)]]));
+    hit.addEventListener("pointerleave", hideTip);
+  });
+  const last = pts[pts.length - 1];
+  txt(svg, x(pts.length - 1) - 6, y(last.v) - 8, last.r.name, { "text-anchor": "end", class: "lbl" });
+}
+
+// ---------- A vs B ----------
+function fillRunSelect(sel, def) {
+  const cur = sel.value;
+  sel.replaceChildren();
+  [...runs].sort((a, b) => b.stamp.localeCompare(a.stamp)).forEach((r) => {
+    const o = document.createElement("option");
+    o.value = r.id; o.textContent = `${r.name} (${stampStr(r.stamp)})`;
+    sel.appendChild(o);
+  });
+  sel.value = cur && byId[cur] ? cur : def;
+}
+function pairRows() {
+  const A = byId[$("selA").value], B = byId[$("selB").value];
+  if (!A || !B) return null;
+  const seeds = Object.keys(A.seeds).filter((s) => B.seeds[s]);
+  const rows = seeds.map((s) => {
+    const a = A.seeds[s], b = B.seeds[s];
+    const ok = a[0] > 0 && b[0] > 0;
+    return { s: +s, a: a[0], b: b[0], ta: a[1], tb: b[1], ea: a[2], eb: b[2], r: ok ? a[0] / b[0] - 1 : NaN, lr: ok ? Math.log(a[0] / b[0]) : NaN };
+  });
+  return { A, B, rows };
+}
+function renderDiff() {
+  const box = $("diffChart"), stat = $("diffStat");
+  box.replaceChildren(); stat.replaceChildren();
+  const p = pairRows();
+  if (!p) return;
+  const rows = p.rows.filter((r) => isFinite(r.lr)).sort((a, b) => a.lr - b.lr);
+  const n = rows.length;
+  const win = rows.filter((r) => r.lr < 0).length, lose = rows.filter((r) => r.lr > 0).length;
+  const mean = n ? rows.reduce((a, r) => a + r.lr, 0) / n : NaN;
+  const sd = n > 1 ? Math.sqrt(rows.reduce((a, r) => a + (r.lr - mean) ** 2, 0) / (n - 1)) : 0;
+  const se2 = 2 * sd / Math.sqrt(Math.max(1, n));
+  const verdict = !n ? "" : (mean + se2 < 0 ? "A が有意に良い" : mean - se2 > 0 ? "B が有意に良い" : "有意差なし（±2SE）");
+  [[`${win} / ${lose} / ${n - win - lose}`, "A 勝 / 負 / 分"],
+   [`${fmt(100 * (Math.exp(mean) - 1), 2)}%`, "A/B − 1（幾何平均）"],
+   [`±${fmt(100 * se2, 2)}%`, "2SE"], [verdict, "判定"]].forEach(([v, k]) => {
+    const d = document.createElement("div"), b = document.createElement("b"), s = document.createElement("span");
+    b.textContent = v; s.textContent = k; d.append(b, s); stat.appendChild(d);
+  });
+  if (!n) return;
+  const W = box.clientWidth || 800, H = 260, m = { l: 52, r: 16, t: 12, b: 24 };
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H }, box);
+  const vs = rows.map((r) => 100 * r.r);
+  let lo = Math.min(0, ...vs), hi = Math.max(0, ...vs);
+  if (lo === hi) { lo = -1; hi = 1; }
+  const y = (v) => m.t + (hi - v) / (hi - lo) * (H - m.t - m.b);
+  for (const tv of niceTicks(lo, hi)) {
+    el("line", { x1: m.l, x2: W - m.r, y1: y(tv), y2: y(tv), class: "grid" }, svg);
+    txt(svg, m.l - 6, y(tv) + 4, fmt(tv, 1) + "%", { "text-anchor": "end" });
+  }
+  const bw = (W - m.l - m.r) / n, gap = bw > 6 ? 2 : 0;
+  rows.forEach((r, i) => {
+    const v = 100 * r.r, x0 = m.l + i * bw;
+    const yt = Math.min(y(v), y(0)), h = Math.max(1, Math.abs(y(v) - y(0)));
+    const hit = el("rect", { x: x0, y: m.t, width: bw, height: H - m.t - m.b, class: "hit" }, svg);
+    el("rect", { x: x0 + gap / 2, y: yt, width: Math.max(1, bw - gap), height: h, rx: Math.min(2, bw / 4), class: (v <= 0 ? "win" : "lose") + " mark" }, svg);
+    hit.addEventListener("pointermove", (ev) => showTip(ev, [["", `${v > 0 ? "+" : ""}${fmt(v, 2)}%`], ["seed", r.s], ["A", r.a.toLocaleString()], ["B", r.b.toLocaleString()]]));
+    hit.addEventListener("pointerleave", hideTip);
+  });
+  el("line", { x1: m.l, x2: W - m.r, y1: y(0), y2: y(0), class: "axis" }, svg);
+  txt(svg, m.l, H - 6, "← A の勝ち", { class: "lbl" });
+  txt(svg, W - m.r, H - 6, "A の負け →", { class: "lbl", "text-anchor": "end" });
+}
+
+// ---------- seed table ----------
+let seedSort = "r", seedDir = -1;
+function renderSeedTable() {
+  const t = $("seedTable");
+  t.replaceChildren();
+  const p = pairRows();
+  if (!p) return;
+  const rows = [...p.rows].sort((a, b) => {
+    const x = a[seedSort], y = b[seedSort];
+    return seedDir * ((isNaN(x) ? Infinity : x) - (isNaN(y) ? Infinity : y));
+  });
+  const cols = [["s", "seed"], ["a", "A score"], ["b", "B score"], ["r", "A/B − 1"], ["ta", "A time"], ["tb", "B time"], ["ea", "A E"], ["eb", "B E"]];
+  const hr = t.insertRow();
+  for (const [k, label] of cols) {
+    const th = document.createElement("th");
+    th.textContent = label + (seedSort === k ? (seedDir > 0 ? " ▲" : " ▼") : "");
+    th.onclick = () => { if (seedSort === k) seedDir = -seedDir; else { seedSort = k; seedDir = 1; } renderSeedTable(); };
+    hr.appendChild(th);
+  }
+  for (const r of rows) {
+    const tr = t.insertRow();
+    [r.s, r.a.toLocaleString(), r.b.toLocaleString(), isFinite(r.r) ? (r.r > 0 ? "+" : "") + fmt(100 * r.r, 2) + "%" : "–",
+     fmt(r.ta, 2), fmt(r.tb, 2), r.ea ?? "–", r.eb ?? "–"].forEach((v, i) => {
+      const c = tr.insertCell(); c.textContent = v;
+      if (i === 3 && isFinite(r.r) && r.r !== 0) c.className = r.r > 0 ? "pos" : "neg";
+    });
+  }
+}
+
+// ---------- strip ----------
+function renderStrip() {
+  const box = $("strip");
+  box.replaceChildren();
+  const sel = runs.filter((r) => selected.has(r.id));
+  if (!sel.length) { box.textContent = "run を選択してください"; return; }
+  const data = sel.map((r) => ({ r, pts: Object.keys(r.seeds).filter((s) => valid(r, s) && best[s]).map((s) => ({ s, v: r.seeds[s][0] / best[s] })) }));
+  const all = data.flatMap((d) => d.pts.map((p) => p.v));
+  if (!all.length) { box.textContent = "データなし"; return; }
+  const W = box.clientWidth || 800, rowH = 28, m = { l: 200, r: 16, t: 8, b: 24 };
+  const H = m.t + m.b + rowH * data.length;
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H }, box);
+  let lo = 1, hi = Math.max(...all);
+  if (hi === lo) hi = lo + 0.01;
+  hi += (hi - lo) * 0.05;
+  const x = (v) => m.l + (v - lo) / (hi - lo) * (W - m.l - m.r);
+  for (const tv of niceTicks(lo, hi)) {
+    el("line", { x1: x(tv), x2: x(tv), y1: m.t, y2: H - m.b, class: "grid" }, svg);
+    txt(svg, x(tv), H - 6, fmt(tv, 3), { "text-anchor": "middle" });
+  }
+  data.forEach((d, i) => {
+    const cy = m.t + rowH * i + rowH / 2;
+    txt(svg, m.l - 8, cy + 4, `${d.r.name} ${stampStr(d.r.stamp)}`, { "text-anchor": "end", class: "lbl" });
+    d.pts.forEach((p) => {
+      const jitter = ((+p.s * 7919) % 13 - 6) * 0.9;
+      const hit = el("circle", { cx: x(p.v), cy: cy + jitter, r: 8, class: "hit" }, svg);
+      el("circle", { cx: x(p.v), cy: cy + jitter, r: 3, class: "dot-faint mark" }, svg);
+      hit.addEventListener("pointermove", (ev) => showTip(ev, [["", fmt(p.v, 4)], ["seed", p.s], ["score", d.r.seeds[p.s][0].toLocaleString()], ["best", best[p.s].toLocaleString()]]));
+      hit.addEventListener("pointerleave", hideTip);
+    });
+  });
+}
+
+// ---------- features ----------
+function spearman(xs, ys) {
+  const rk = (v) => {
+    const o = v.map((_, i) => i).sort((a, b) => v[a] - v[b]), r = new Array(v.length);
+    for (let i = 0; i < o.length;) {
+      let j = i;
+      while (j + 1 < o.length && v[o[j + 1]] === v[o[i]]) j++;
+      for (let k = i; k <= j; k++) r[o[k]] = (i + j) / 2;
+      i = j + 1;
+    }
+    return r;
+  };
+  const a = rk(xs), b = rk(ys), n = a.length;
+  const ma = a.reduce((s, v) => s + v, 0) / n, mb = b.reduce((s, v) => s + v, 0) / n;
+  let num = 0, da = 0, db = 0;
+  for (let i = 0; i < n; i++) { num += (a[i] - ma) * (b[i] - mb); da += (a[i] - ma) ** 2; db += (b[i] - mb) ** 2; }
+  return da && db ? num / Math.sqrt(da * db) : NaN;
+}
+function renderFeat() {
+  const box = $("featChart");
+  box.replaceChildren();
+  const r = byId[$("featRun").value], key = $("featKey").value;
+  if (!r || !key) { box.textContent = "特徴量なし（analyze.py の features() を書く）"; $("featCorr").textContent = ""; return; }
+  const pts = Object.keys(r.seeds).filter((s) => valid(r, s) && best[s] && feats[s] && feats[s][key] != null)
+    .map((s) => ({ s, x: feats[s][key], y: r.seeds[s][0] / best[s] }));
+  $("featCorr").textContent = pts.length > 2 ? `Spearman ρ = ${fmt(spearman(pts.map((p) => p.x), pts.map((p) => p.y)), 3)}（n=${pts.length}）` : "";
+  if (!pts.length) return;
+  const W = box.clientWidth || 800, H = 280, m = { l: 56, r: 16, t: 12, b: 36 };
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H }, box);
+  let [x0, x1] = [Math.min(...pts.map((p) => p.x)), Math.max(...pts.map((p) => p.x))];
+  let [y0, y1] = [1, Math.max(...pts.map((p) => p.y))];
+  if (x0 === x1) { x0 -= 1; x1 += 1; }
+  if (y0 === y1) y1 = y0 + 0.01;
+  const px = (v) => m.l + (v - x0) / (x1 - x0) * (W - m.l - m.r);
+  const py = (v) => m.t + (y1 - v) / (y1 - y0) * (H - m.t - m.b);
+  for (const tv of niceTicks(y0, y1)) { el("line", { x1: m.l, x2: W - m.r, y1: py(tv), y2: py(tv), class: "grid" }, svg); txt(svg, m.l - 6, py(tv) + 4, fmt(tv, 3), { "text-anchor": "end" }); }
+  for (const tv of niceTicks(x0, x1)) txt(svg, px(tv), H - m.b + 16, fmt(tv, 2), { "text-anchor": "middle" });
+  el("line", { x1: m.l, x2: W - m.r, y1: H - m.b, y2: H - m.b, class: "axis" }, svg);
+  txt(svg, (m.l + W - m.r) / 2, H - 4, key, { "text-anchor": "middle", class: "lbl" });
+  txt(svg, m.l, m.t - 2, "score / best", { class: "lbl" });
+  pts.forEach((p) => {
+    const hit = el("circle", { cx: px(p.x), cy: py(p.y), r: 12, class: "hit" }, svg);
+    el("circle", { cx: px(p.x), cy: py(p.y), r: 4, class: "dot mark" }, svg);
+    hit.addEventListener("pointermove", (ev) => showTip(ev, [["", fmt(p.y, 4)], ["seed", p.s], [key, fmt(p.x, 3)]]));
+    hit.addEventListener("pointerleave", hideTip);
+  });
+}
+
+// ---------- wiring ----------
+function renderAll() { renderSummary(); renderStrip(); }
+const newest = [...runs].sort((a, b) => b.stamp.localeCompare(a.stamp));
+fillRunSelect($("selA"), newest[0] && newest[0].id);
+fillRunSelect($("selB"), (newest.find((r) => newest[0] && r.name !== newest[0].name) || newest[1] || newest[0] || {}).id);
+fillRunSelect($("featRun"), newest[0] && newest[0].id);
+const fkeys = [...new Set(Object.values(feats).flatMap((f) => Object.keys(f)))];
+fkeys.forEach((k) => { const o = document.createElement("option"); o.value = o.textContent = k; $("featKey").appendChild(o); });
+$("selA").onchange = $("selB").onchange = () => { renderDiff(); renderSeedTable(); };
+$("featRun").onchange = $("featKey").onchange = renderFeat;
+$("selLatest").onclick = () => { selected = new Set(DATA.latest); renderAll(); };
+$("selAll").onclick = () => { selected = new Set(runs.map((r) => r.id)); renderAll(); };
+$("selNone").onclick = () => { selected = new Set(); renderAll(); };
+function renderCharts() { renderProgress(); renderDiff(); renderStrip(); renderFeat(); }
+renderSummary(); renderCharts(); renderSeedTable();
+let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(renderCharts, 150); });
+</script>
+</body>
+</html>

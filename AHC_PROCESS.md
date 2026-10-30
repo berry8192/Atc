@@ -30,8 +30,13 @@
    - reactive 問題: tester 経由で実行、スコアは tester の stderr `Score = N`
    - 非 reactive: `vis in out` の stdout からスコア
 6. 提出環境: `oj`（`pip install online-judge-tools aclogin` → ブラウザの `REVEL_SESSION` を `aclogin --tools oj` で登録）
-   - 提出: `oj submit https://atcoder.jp/contests/ahcXXX/tasks/ahcXXX_a X.cc --language <ID>`
    - Cookie は人間が入力（チャットに貼らない）
+   - `oj submit` は問題ページのパースで落ちることがある（AHC074: メモリ制限表記の変更で AssertionError）
+     → `python3 atcoder_submit.py submit ahcXXX ahcXXX_a X.cc --lang 6017`（oj の Cookie を流用して直接 POST）
+   - `python3 atcoder_submit.py status ahcXXX` で提出結果、`langs ahcXXX` で言語 ID（6017 = C++23 GCC 15.2）
+   - 長期AHCは**提出間隔30分以上**
+7. 部門・GP 条件を確認: With AI 部門は終了後1週間以内に解説タブへ AI 利用方法の解説投稿が GP30 の条件
+   （https://atcoder.jp/posts/long-ahc-divisions-2026）→ `LOG.md` を解説の素材として残す
 
 ## 2. 初日: ベースライン → 考察
 
@@ -52,6 +57,8 @@
 - **分析**: `python3 analyze.py`（最新 run 一覧: avg / 疑似順位スコア / ベスト比 / E / 最大時間）
   - `--diff A B`: seed ごとの勝敗、平均 log 比 ±2SE、大負け seed の列挙 → 振り返り対象
   - `--feat`: 入力特徴量との相関（`features()` を問題ごとに書く）
+  - `--html`: `test_results/report.html`（一覧・rel 推移・A/B 比較バー・分布・特徴量散布図・seed 表）
+    → `explorer.exe "$(wslpath -w test_results/report.html)"` で開く。テンプレートは `report_template.html`
 - **順位スコア制**: 平均だけで判断しない。疑似順位スコアと勝敗数、大負け seed を必ず見る
 - **コミット**: 意味のある区切り（新戦略・改善確定・ツール追加）ごとにコミット
 
@@ -86,3 +93,4 @@
 ## 改訂履歴
 
 - 2026-10-31 (AHC074): 初版。test.sh 並列化・best.txt・analyze.py（疑似順位スコア）を導入
+- 2026-10-31 (AHC074): HTML レポート、atcoder_submit.py（oj のパース失敗回避）、提出間隔・With AI 解説義務を追記
