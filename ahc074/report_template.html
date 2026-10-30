@@ -79,6 +79,16 @@ svg .lbl { fill: var(--text-secondary); }
 #tip b { font-size: 13px; }
 #tip .k { color: var(--text-secondary); }
 .muted { color: var(--muted); }
+.tnode { display: flex; gap: 8px; align-items: baseline; padding: 3px 0; border-bottom: 1px solid var(--grid); flex-wrap: wrap; }
+.tnode.click { cursor: pointer; }
+.tnode.click:hover { background: var(--hover); }
+.tid { font-weight: 600; min-width: 3.5em; font-variant-numeric: tabular-nums; }
+.chip { font-size: 11px; padding: 0 6px; border-radius: 9px; border: 1px solid var(--axis); color: var(--text-secondary); white-space: nowrap; }
+.chip.best { border-color: var(--series-1); color: var(--series-1); font-weight: 600; }
+.chip.wip { border-style: dashed; }
+.tnode.dead .ttitle { text-decoration: line-through; color: var(--muted); }
+.tscore { font-variant-numeric: tabular-nums; color: var(--text-primary); white-space: nowrap; }
+.tnote { color: var(--text-secondary); font-size: 12px; }
 .scroll { max-height: 420px; overflow-y: auto; }
 .pos { color: var(--lose); } .neg { color: var(--win); }
 </style>
@@ -87,6 +97,12 @@ svg .lbl { fill: var(--text-secondary); }
 <main>
   <h1>スコア分析</h1>
   <p class="sub" id="meta"></p>
+
+  <div class="card">
+    <h2>探索ツリー</h2>
+    <p class="sub">TREE.md から生成。ファイル付きノードは最新 run の avg / rel を表示。ノードをクリックすると下の A/B 比較の A に設定。</p>
+    <div id="tree"></div>
+  </div>
 
   <div class="card">
     <h2>作戦一覧</h2>
@@ -483,6 +499,42 @@ function renderFeat() {
   });
 }
 
+// ---------- tree ----------
+const STATUS_JA = { open: "未着手", wip: "作業中", done: "評価済", best: "本線", hold: "保留", dead: "棄却" };
+function latestRunOf(name) {
+  return [...runs].filter((r) => r.name === name).sort((a, b) => b.stamp.localeCompare(a.stamp))[0];
+}
+function renderTree() {
+  const box = $("tree");
+  box.replaceChildren();
+  const nodes = DATA.tree || [];
+  if (!nodes.length) { box.textContent = "TREE.md なし"; return; }
+  for (const n of nodes) {
+    const row = document.createElement("div");
+    row.className = "tnode " + n.status;
+    row.style.paddingLeft = (n.depth * 20) + "px";
+    const id = document.createElement("span"); id.className = "tid"; id.textContent = n.id;
+    const chip = document.createElement("span"); chip.className = "chip " + n.status; chip.textContent = STATUS_JA[n.status] || n.status;
+    const title = document.createElement("span"); title.className = "ttitle"; title.textContent = n.title;
+    row.append(id, chip, title);
+    const fileRuns = n.files.map((f) => latestRunOf(f)).filter(Boolean);
+    for (const r of fileRuns) {
+      const sc = document.createElement("span"); sc.className = "tscore";
+      const seeds = Object.keys(r.seeds);
+      const ok = seeds.filter((s) => valid(r, s));
+      const avg = ok.length ? ok.reduce((a, s) => a + r.seeds[s][0], 0) / ok.length : NaN;
+      sc.textContent = `${r.name}: avg ${fmt(avg, 0)} / rel ${fmt(relOf(r, seeds), 2)}`;
+      row.appendChild(sc);
+    }
+    if (n.note) { const nt = document.createElement("span"); nt.className = "tnote"; nt.textContent = n.note; row.appendChild(nt); }
+    if (fileRuns.length) {
+      row.classList.add("click");
+      row.onclick = () => { $("selA").value = fileRuns[0].id; renderDiff(); renderSeedTable(); $("selA").scrollIntoView({ behavior: "smooth", block: "center" }); };
+    }
+    box.appendChild(row);
+  }
+}
+
 // ---------- wiring ----------
 function renderAll() { renderSummary(); renderStrip(); }
 const newest = [...runs].sort((a, b) => b.stamp.localeCompare(a.stamp));
@@ -497,7 +549,7 @@ $("selLatest").onclick = () => { selected = new Set(DATA.latest); renderAll(); }
 $("selAll").onclick = () => { selected = new Set(runs.map((r) => r.id)); renderAll(); };
 $("selNone").onclick = () => { selected = new Set(); renderAll(); };
 function renderCharts() { renderProgress(); renderDiff(); renderStrip(); renderFeat(); }
-renderSummary(); renderCharts(); renderSeedTable();
+renderTree(); renderSummary(); renderCharts(); renderSeedTable();
 let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(renderCharts, 150); });
 </script>
 </body>

@@ -266,6 +266,32 @@ def load_features(seeds):
     return out
 
 
+TREE_RE = re.compile(r"^(\s*)- (\S+) \[(\w+)\] (.*)$")
+
+
+def load_tree():
+    """TREE.md のツリー節を [{id, depth, status, title, files, note}] に"""
+    f = os.path.join(ROOT, "TREE.md")
+    if not os.path.isfile(f):
+        return []
+    nodes, on = [], False
+    for line in open(f, encoding="utf-8"):
+        if line.startswith("## "):
+            on = line.strip() == "## ツリー"
+            continue
+        m = TREE_RE.match(line.rstrip("\n"))
+        if not on or not m:
+            continue
+        parts = [x.strip() for x in m.group(4).split("::")]
+        nodes.append({
+            "id": m.group(2), "depth": len(m.group(1)) // 2, "status": m.group(3),
+            "title": parts[0],
+            "files": [x.strip() for x in parts[1].split(",") if x.strip()] if len(parts) > 1 else [],
+            "note": parts[2] if len(parts) > 2 else "",
+        })
+    return nodes
+
+
 def html(runs, best, latest):
     data = {
         "generated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -277,6 +303,7 @@ def html(runs, best, latest):
         "best": best,
         "latest": latest,
         "tl": TL,
+        "tree": load_tree(),
         "features": load_features(sorted({s for r in runs.values() for s in r["seeds"]})),
     }
     tpl = open(os.path.join(ROOT, "report_template.html"), encoding="utf-8").read()
