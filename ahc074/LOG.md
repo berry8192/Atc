@@ -28,3 +28,15 @@
 - `oj submit` が問題ページのメモリ制限パースで AssertionError → `atcoder_submit.py`（oj Cookie で直接 POST）を作成して提出
 - 分析を HTML 化: `python3 analyze.py --html` → `test_results/report.html`（ヘッドレス Chromium でライト/ダーク表示確認済み）
 - [プロセス改善] 公式告知を確認: 提出間隔30分以上、With AI 部門は終了後1週間以内の解説投稿が GP30 条件 → RULES.md / AHC_PROCESS.md に反映
+
+## 2026-10-31 04:20  [調査→プロセス改善] 調査レポート完成・P0 反映
+- レポート: `reports/AHC 参加記 やってよかったこと.md`（調査メモ: `research_notes/`）
+  - 要旨: 上位者の「効いた」は評価インフラと観察。With AI では人間が方向と採否、AI が実装と量。
+    AI は同じ指標を何百回も最適化するので指標の歪みが増幅される → 評価の信頼性が律速
+- 反映（P0）:
+  - test.sh: **失敗 seed が 0 点として平均に入り、最小化問題で良く見えるバグ**を修正。timeout(TL×5)・TLE/90%TL 警告・
+    meta.txt/ソースコピー/index.tsv・flock・FREEZE_BEST・START/IN を追加（止まらない解でタイムアウト動作を確認済み）
+  - analyze.py: `--diff` に符号検定 p と判定（採用/保留/棄却・必要 seed 数）、一覧に p95/>90%TL/コメント
+  - validation 入力 seed 1000–1999 を生成（`external_tools/in/1000.txt…`）
+  - AHC_PROCESS.md: 時間配分（ピボット最終判断 11/6 19:00、AtCoder 環境確認 11/7）、評価プロトコル、TLE 安全策、`[指示]` ログ
+- 未反映（要相談）: 役割分担の With AI 向け改訂、P1/P2（NOW.md、--worst/--groups/--pool、パラメータ規約 等）

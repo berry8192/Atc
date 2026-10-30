@@ -31,6 +31,12 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 RES = os.path.join(ROOT, "test_results")
 IN_DIR = os.path.join(ROOT, "external_tools", "in")
 RUN_RE = re.compile(r"^(.*)_(\d{14})$")
+TL = 2.0  # 秒 (問題ごとに変更)
+
+
+def p95(xs):
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, int(math.ceil(0.95 * len(xs))) - 1)] if xs else 0.0
 
 
 def load_runs():
@@ -54,8 +60,14 @@ def load_runs():
                 elif tok.startswith("T="):
                     t = int(tok[2:])
             seeds[int(p[0])] = dict(score=int(p[1]), time=float(p[2]), E=e, T=t)
+        meta = {}
+        mf = os.path.join(RES, d, "meta.txt")
+        if os.path.isfile(mf):
+            for line in open(mf, encoding="utf-8"):
+                k, _, v = line.partition(":")
+                meta[k.strip()] = v.strip()
         if seeds:
-            runs[d] = dict(name=m.group(1), stamp=m.group(2), seeds=seeds)
+            runs[d] = dict(name=m.group(1), stamp=m.group(2), seeds=seeds, meta=meta)
     return runs
 
 
@@ -109,7 +121,8 @@ def table(runs, sel, best):
             tie = sum(1 for x in sc if x == sc[i]) - 1
             rank[d] += 1 - (lose + 0.5 * tie) / n
     print("common seeds: %d   runs: %d" % (len(common), n))
-    hdr = "%-34s %10s %7s %7s %9s %7s %6s" % ("run", "avg", "rank", "rel", "E>0", "maxT", "fail")
+    hdr = "%-34s %10s %7s %7s %9s %6s %6s %5s %5s  %s" % (
+        "run", "avg", "rank", "rel", "E>0", "p95T", "maxT", ">90%", "fail", "comment")
     print(hdr)
     print("-" * len(hdr))
     for d in sel:
@@ -120,10 +133,13 @@ def table(runs, sel, best):
         rels = [best[s] / r["seeds"][s]["score"] for s in common if valid(r, s) and s in best]
         rel = 100 * sum(rels) / len(rels) if rels else float("nan")
         es = [v["E"] for v in vals if v["E"]]
-        maxt = max(v["time"] for v in vals) if vals else 0
+        ts = [v["time"] for v in vals]
+        maxt = max(ts) if ts else 0
+        slow = sum(1 for t in ts if t > 0.9 * TL)
         fail = len(vals) - len(ok)
-        print("%-34s %10.1f %7.2f %7.2f %4d/%-4d %7.2f %6d" % (
-            d[:34], avg, 100 * rank[d] / max(1, len(common)), rel, len(es), sum(es), maxt, fail))
+        print("%-34s %10.1f %7.2f %7.2f %4d/%-4d %6.2f %6.2f %5d %5d  %s" % (
+            d[:34], avg, 100 * rank[d] / max(1, len(common)), rel, len(es), sum(es), p95(ts), maxt, slow, fail,
+            r["meta"].get("comment", "")))
 
 
 def diff(runs, a, b):
@@ -143,6 +159,21 @@ def diff(runs, a, b):
     print("A = %s\nB = %s" % (a, b))
     print("seeds %d: A win %d / lose %d / tie %d" % (len(rows), win, lose, len(rows) - win - lose))
     print("mean log(A/B) = %+.4f  (±%.4f, 2SE)  → A は B の %.2f%% のスコア" % (mean, 2 * se, 100 * math.exp(mean)))
+    # 符号検定 (両側, 引き分け除外, 二項分布の正確計算)
+    k, m = min(win, lose), win + lose
+    pval = min(1.0, 2 * sum(math.comb(m, i) for i in range(k + 1)) / 2 ** m) if m else 1.0
+    if mean + 2 * se < 0 and win > lose:
+        verdict = "採用 (A が有意に良い)"
+    elif mean - 2 * se > 0 and lose > win:
+        verdict = "棄却 (A が有意に悪い)"
+    else:
+        verdict = "保留"
+        if mean != 0 and se > 0:
+            need = int(math.ceil(len(rows) * (2 * se / abs(mean)) ** 2))
+            verdict += " (この差を 2SE で検出するには約 %d seed 必要)" % need
+        elif mean == 0:
+            verdict += " (差なし)"
+    print("符号検定 p = %.4f   勝率 %.1f%%   → 判定: %s" % (pval, 100 * win / max(1, m), verdict))
     print("\nA が大きく負けた seed (log(A/B) 大きい順):")
     for r in sorted(rows, reverse=True)[:10]:
         if r[0] <= 0:
@@ -239,12 +270,13 @@ def html(runs, best, latest):
     data = {
         "generated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "runs": [
-            {"id": d, "name": r["name"], "stamp": r["stamp"],
+            {"id": d, "name": r["name"], "stamp": r["stamp"], "comment": r["meta"].get("comment", ""),
              "seeds": {s: [v["score"], v["time"], v["E"], v["T"]] for s, v in r["seeds"].items()}}
             for d, r in sorted(runs.items(), key=lambda x: x[1]["stamp"])
         ],
         "best": best,
         "latest": latest,
+        "tl": TL,
         "features": load_features(sorted({s for r in runs.values() for s in r["seeds"]})),
     }
     tpl = open(os.path.join(ROOT, "report_template.html"), encoding="utf-8").read()

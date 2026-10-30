@@ -238,6 +238,9 @@ function renderSummary() {
       rel: relOf(r, seeds),
       eSeeds: es.length, eSum: es.reduce((a, b) => a + b, 0),
       maxT: Math.max(...seeds.map((s) => r.seeds[s][1])),
+      p95T: (() => { const ts = seeds.map((s) => r.seeds[s][1]).sort((a, b) => a - b); return ts.length ? ts[Math.min(ts.length - 1, Math.ceil(0.95 * ts.length) - 1)] : NaN; })(),
+      slow: seeds.filter((s) => r.seeds[s][1] > 0.9 * (DATA.tl || 2)).length,
+      comment: r.comment || "",
       fail: seeds.length - ok.length,
     };
   });
@@ -248,7 +251,8 @@ function renderSummary() {
   });
   const cols = [
     ["sel", "", "l"], ["name", "作戦", "l"], ["stamp", "実行", "l"], ["n", "seeds"], ["avg", "avg ↓"],
-    ["rank", "rank ↑"], ["rel", "rel ↑"], ["eSeeds", "E>0 seeds"], ["eSum", "ΣE"], ["maxT", "max time"], ["fail", "fail"],
+    ["rank", "rank ↑"], ["rel", "rel ↑"], ["eSeeds", "E>0 seeds"], ["eSum", "ΣE"], ["p95T", "p95 time"], ["maxT", "max time"], ["slow", ">90% TL"], ["fail", "fail"],
+    ["comment", "コメント", "l"],
   ];
   const t = $("summary");
   t.replaceChildren();
@@ -267,8 +271,8 @@ function renderSummary() {
     cb.onchange = () => { cb.checked ? selected.add(r.id) : selected.delete(r.id); renderAll(); };
     const c0 = tr.insertCell(); c0.appendChild(cb); c0.className = "l";
     const vals = [r.name, stampStr(r.stamp), r.n, fmt(r.avg), fmt(r.rank, 2), fmt(r.rel, 2),
-      r.eSeeds, r.eSum, fmt(r.maxT, 2) + "s", r.fail];
-    vals.forEach((v, i) => { const c = tr.insertCell(); c.textContent = v; if (i < 2) c.className = "l"; });
+      r.eSeeds, r.eSum, fmt(r.p95T, 2) + "s", fmt(r.maxT, 2) + "s", r.slow, r.fail, r.comment];
+    vals.forEach((v, i) => { const c = tr.insertCell(); c.textContent = v; if (i < 2 || i === vals.length - 1) c.className = "l"; });
   }
 }
 
@@ -337,7 +341,7 @@ function renderDiff() {
   const mean = n ? rows.reduce((a, r) => a + r.lr, 0) / n : NaN;
   const sd = n > 1 ? Math.sqrt(rows.reduce((a, r) => a + (r.lr - mean) ** 2, 0) / (n - 1)) : 0;
   const se2 = 2 * sd / Math.sqrt(Math.max(1, n));
-  const verdict = !n ? "" : (mean + se2 < 0 ? "A が有意に良い" : mean - se2 > 0 ? "B が有意に良い" : "有意差なし（±2SE）");
+  const verdict = !n ? "" : (mean + se2 < 0 && win > lose ? "採用（A が有意に良い）" : mean - se2 > 0 && lose > win ? "棄却（A が有意に悪い）" : "保留（±2SE 内）");
   [[`${win} / ${lose} / ${n - win - lose}`, "A 勝 / 負 / 分"],
    [`${fmt(100 * (Math.exp(mean) - 1), 2)}%`, "A/B − 1（幾何平均）"],
    [`±${fmt(100 * se2, 2)}%`, "2SE"], [verdict, "判定"]].forEach(([v, k]) => {
