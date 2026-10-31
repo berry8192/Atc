@@ -74,3 +74,8 @@
   - `--diff 02_block_mdp 01_single_cell`: 採用（勝率 100%、−11〜−12.5%）
 - 提出: https://atcoder.jp/contests/ahc074/submissions/80490805 → AC 1,446,375（50ケース平均 28,928。ローカルと一致）
 - 注意（実装者より）: m=8 では全点対距離が持てない（40320²）→ g=4 版は目標ごとの多始点 BFS＋価値表の事前計算が必要
+
+## 2026-10-31 17:25  [プロセス改善] analyze.py の run 選択を dev/val 分離
+- 問題: 「作戦ごとの最新 run」で validation run（seed 1000〜）と dev run（0〜99）が混ざり、共通 seed が 0 件になった
+- 修正: 既定は dev 集合（seed<1000）で作戦ごとに十分な seed 数の最新 run、`--val` で validation 集合。`--diff` も同様
+- [観察] 作業中の 03_paint_search（塗りモデル）が dev で avg 24683（24.1 手/注文）。ブロック分解(28.3)より大幅に良い

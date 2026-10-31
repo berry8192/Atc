@@ -82,7 +82,29 @@ def load_best():
     return best
 
 
-def select(runs, keys, all_runs):
+VAL_START = 1000  # seed >= これは validation 集合
+
+
+def in_set(r, which):
+    ss = r["seeds"].keys()
+    return all(x >= VAL_START for x in ss) if which == "val" else all(x < VAL_START for x in ss)
+
+
+def latest_per_name(runs, which):
+    """作戦ごとに、指定集合 (dev/val) の run のうち seed 数が十分 (>= min(100, 最大)) な最新のもの"""
+    by = defaultdict(list)
+    for d, r in runs.items():
+        if in_set(r, which):
+            by[r["name"]].append(d)
+    out = []
+    for name, ds in by.items():
+        mx = max(len(runs[d]["seeds"]) for d in ds)
+        ok = [d for d in ds if len(runs[d]["seeds"]) >= min(100, mx)]
+        out.append(max(ok, key=lambda d: runs[d]["stamp"]))
+    return sorted(out, key=lambda d: runs[d]["stamp"])
+
+
+def select(runs, keys, all_runs, which="dev"):
     if keys:
         sel = []
         for k in keys:
@@ -92,15 +114,15 @@ def select(runs, keys, all_runs):
             cand = [d for d, r in runs.items() if r["name"] == k]
             if not cand:
                 sys.exit("not found: %s" % k)
-            sel += cand if all_runs else [max(cand, key=lambda d: runs[d]["stamp"])]
+            if not all_runs:
+                inset = [d for d in cand if in_set(runs[d], which)] or cand
+                lp = [d for d in latest_per_name({d: runs[d] for d in inset}, which)]
+                cand = lp or [max(inset, key=lambda d: runs[d]["stamp"])]
+            sel += cand
         return sel
     if all_runs:
         return sorted(runs, key=lambda d: runs[d]["stamp"])
-    latest = {}
-    for d, r in runs.items():
-        if r["name"] not in latest or r["stamp"] > runs[latest[r["name"]]]["stamp"]:
-            latest[r["name"]] = d
-    return sorted(latest.values(), key=lambda d: runs[d]["stamp"])
+    return latest_per_name(runs, which)
 
 
 def valid(r, s):
@@ -322,19 +344,21 @@ def main():
     ap.add_argument("--diff", nargs=2, metavar=("A", "B"))
     ap.add_argument("--feat", action="store_true")
     ap.add_argument("--html", action="store_true")
+    ap.add_argument("--val", action="store_true", help="validation 集合 (seed>=1000) の run を選ぶ")
     args = ap.parse_args()
     runs = load_runs()
     if not runs:
         sys.exit("no runs in %s" % RES)
     best = load_best()
+    which = "val" if args.val else "dev"
     if args.html:
-        html(runs, best, select(runs, [], False))
+        html(runs, best, select(runs, [], False, "dev"))
         return
     if args.diff:
-        a, b = select(runs, args.diff, False)
+        a, b = select(runs, args.diff, False, which)
         diff(runs, a, b)
         return
-    sel = select(runs, args.runs, args.all_runs)
+    sel = select(runs, args.runs, args.all_runs, which)
     if args.feat:
         feat(runs, sel, best)
         return
