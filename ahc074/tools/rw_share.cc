@@ -2333,6 +2333,7 @@ vector<PaperDef> designGroup() {
 // 4. Phase B  5. 反転
 int CHECKVIS = 0; long long statInvis = 0, statUncover = 0;
 long long statGA = 0, statGB = 0, statGC = 0, statGFail = 0, statGMainExp = 0, statGMainMoves = 0, statGRem = 0;
+bool PLOG2ON = getenv("AHC_PLOG2") != nullptr; long long plog2Tot[2] = {0, 0}, plog2Bad[2] = {0, 0}, plog2NotHome[2] = {0, 0};  // 第25回
 vector<pair<int, int>> solveGroup(u64 T, int b) {
     State s = cur;
     fullCalc(s, T);
@@ -2496,6 +2497,16 @@ vector<pair<int, int>> solveGroup(u64 T, int b) {
         if (inML(found)) avoidW |= 1ULL << anchorWin[found];
     }
     statGRem += ops.size() - ops0;
+    if (PLOG2ON) {  // 第25回: 外す直後（範囲塗りの前）の、覆えない窓の誤りの数を種類別に
+        int mr = -1; u64 cv = 0;
+        for (int q : ML) { mr = max(mr, rankOfWin[anchorWin[q]]); cv |= supp[q]; }
+        u64 bad = (s.disp ^ T) & ~cv;
+        for (int w = 0; w < N; w++) if (!(cv >> w & 1)) {
+            int tr = rankOfWin[w] > mr;
+            plog2Tot[tr]++; plog2Bad[tr] += bad >> w & 1;
+            if (!isHome(s.c0[w])) plog2NotHome[tr]++;
+        }
+    }
     // 範囲塗り
     struct RCand { double net; int k, th; };
     static double bval[N];
@@ -3165,8 +3176,20 @@ int main() {
             if (avgPer > per * 1.05) Wc = max(1, (int)(W * per / avgPer));
         }
         if (remain < 0.05) Wc = 1;
+        long long remB = statGRem, mainB = statGMainMoves;  // 第25回: AHC_PLOG2 用（段ごとの手数の差分）
         auto ops = MODE == 2 ? (GROUP ? solveGroup(Tm, a) : PLAN ? solvePlan(Tm, a) : solveAnchor(Tm, a)) : MODE == 1 ? (HALF >= 0 ? solveMacro2(Tm, a) : solveMacro(Tm, a)) : solve(Tm, Wc);
         tsearch += elapsed() - ts;
+        if (getenv("AHC_PLOG2")) {
+            // 第25回: 注文ごとに 役割, 主の最も深い rank, 覆えない窓（切り詰め = その rank より深い窓 / パターンの穴 = それより浅い窓）,
+            // 外す手, 主の手（掘り出し + 出す）, 残り（範囲塗り + 反転 + その他）、覆えない窓のうち誤り（始めの表示と目標が違う）の数
+            const auto& ml = G7::mainList[a];
+            int mr = -1; u64 cov = 0;
+            for (int k : ml) { mr = max(mr, rankOfWin[anchorWin[k]]); cov |= supp[k]; }
+            int ntr = 0, npt = 0;
+            for (int w = 0; w < N; w++) if (!(cov >> w & 1)) { if (rankOfWin[w] > mr) ntr++; else npt++; }
+            long long rem = statGRem - remB, mainm = statGMainMoves - mainB;
+            fprintf(stderr, "PLOG2 %d %d %d %d %d %lld %lld %lld\n", r, G7::roleOf[a], mr, ntr, npt, rem, mainm, (long long)ops.size() - rem - mainm);
+        }
         if (getenv("AHC_PLOG")) {
             const auto& ml = G7::mainList[a];
             int mr = -1; u64 cov = 0; int ranks[2] = {-1,-1}; int ii = 0;
@@ -3191,6 +3214,7 @@ int main() {
             cout.flush();
         }
     }
+    if (PLOG2ON) fprintf(stderr, "PLOG2SUM trunc: n=%lld bad=%.4f notHome=%.4f  pattern: n=%lld bad=%.4f notHome=%.4f\n", plog2Tot[1], (double)plog2Bad[1] / max(1LL, plog2Tot[1]), (double)plog2NotHome[1] / max(1LL, plog2Tot[1]), plog2Tot[0], (double)plog2Bad[0] / max(1LL, plog2Tot[0]), (double)plog2NotHome[0] / max(1LL, plog2Tot[0]));
     cerr << "stencilMoves/order=" << (double)statStencilMoves / R_ << " fallback=" << statFallback
          << " visStencil=" << (double)statVisSum / R_ << " stencilTopWin=" << (double)statPenSum / R_
          << " uses/order=" << (double)statUses / R_ << " expose/order=" << (double)statExpose / R_
