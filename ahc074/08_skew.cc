@@ -8,6 +8,9 @@
 //  - v3: 設計を時間で決める (開始から 1.35s まで、組分け 55% / 駐車 45%、AHC_DEND / AHC_GFRAC)。焼きなましの温度を
 //    組分け 3.0→0.5、駐車 1.5→0.1 に (07 の 0.02 は低すぎた)。計画の締め切り 1.75s (AHC_PLANTL)
 //    v1 と同じ出力: AHC_DTIME=0 AHC_GT0=4 AHC_GT1=0.02 AHC_PT0=3 AHC_PT1=0.02 AHC_PLANTL=1.6
+//  - v4: 焼きなましの 1 反復を速くした (駐車: rank ごとの差分 Ar/Br を持ち、間の rank の和で評価。組分け: 目標のビット列を直接持つ)。
+//    窓の入れ替えを 12/32 に。最後に単独紙 F の目標どうしを入れ替えて覆えない窓の色をそろえる (N5n)。計画の締め切り 1.65s
+//    v3 と同じ処理: AHC_SKFAST=0 AHC_N5N=0 AHC_PLANTL=1.75
 // 07b_group_plan: 07_group (v5) の注文ごとの計画 (solveGroup) に「近道の候補」を足したもの。設計は 07 と同一。
 //  - 注文ごとに複数の計画 (候補) を状態のコピーの上で最後まで模擬し、表示が目標と一致し・見えない紙を動かさず・
 //    帳簿 (区間にいる紙は rank 順、塗り済みの紙は自分の区間より上) が整っているものの中から
@@ -2486,6 +2489,8 @@ const int WGT[6] = {3, 2, 2, 2, 2, 1};
 const int PAIRS[4][2] = {{3, 0}, {3, 1}, {4, 0}, {4, 2}};  // (上 U, 下 L)
 int pw3[7];
 float tbl[256 * P3]; uint8_t tblM[256 * P3], tblU[256 * P3];
+int16_t tblI[256 * P3];  // 速い差分用: 費用を UNC 単位の整数で (覆えない目標の数、不可は INFI)
+const int INFI = 2000;
 int ALL1;
 void buildTable(float unc) {
     pw3[0] = 1; for (int i = 1; i <= 6; i++) pw3[i] = pw3[i - 1] * 3;
@@ -2511,6 +2516,7 @@ void buildTable(float unc) {
                 if (s == 0) break;
             }
             tbl[pat * P3 + st] = best; tblM[pat * P3 + st] = (uint8_t)bm; tblU[pat * P3 + st] = (uint8_t)bu;
+            tblI[pat * P3 + st] = (int16_t)(best >= G7::INFC ? INFI : bu);
         }
     }
 }
@@ -2591,6 +2597,21 @@ vector<PaperDef> designSkew() {
     const double DEND = envd("AHC_DEND", 1.35), GFRAC = envd("AHC_GFRAC", 0.55);
     auto since0 = [&]() { return chrono::duration<double>(chrono::steady_clock::now() - PROG_T0).count(); };
     const double tG0 = since0(), tG1 = tG0 + GFRAC * max(0.05, DEND - tG0);
+    const bool GFAST = envd("AHC_SKFAST", 1) != 0;
+    const int WSH2 = (int)lround(2 * WSH);
+    vector<array<u64, 8>> bmk(G);
+    for (int g = 0; g < G; g++) for (int t = 0; t < TB; t++) bmk[g][t] = tgt[grp[g][t]];
+    auto gcostI = [&](const array<u64, 8>& x) -> int {  // 2 × gcost (浅い窓の罰も 2 倍の整数)
+        u64 D1 = ~(x[3] ^ x[4]), E1 = ~(x[5] ^ x[6]);
+        u64 nA = ~((D1 | ~(x[0] ^ x[3])) & (E1 | ~(x[0] ^ x[5])));
+        u64 nB = ~(D1 | ~(x[1] ^ x[4]));
+        u64 nC = ~(E1 | ~(x[2] ^ x[6]));
+        u64 nSH = ~SH;
+        return __builtin_popcountll(nA & nSH) + __builtin_popcountll(nA & ~D1 & nSH) + __builtin_popcountll(nA & ~E1 & nSH)
+             + 2 * (__builtin_popcountll(nB & nSH) + __builtin_popcountll(nC & nSH)) + WSH2 * __builtin_popcountll((nA | nB | nC) & SH);
+    };
+    vector<int> gcI(G);
+    for (int g = 0; g < G; g++) gcI[g] = gcostI(bmk[g]);
     long long itG = 0;
     for (long long it = 0; DTIME || it < IT1; it++) {
         if ((it & 255) == 0) {
@@ -2604,10 +2625,29 @@ vector<PaperDef> designSkew() {
             int i = rg.u32() % N, j = rg.u32() % N;
             if (((SH >> i) & 1) == ((SH >> j) & 1)) continue;
             u64 old = SH; SH ^= (1ULL << i) | (1ULL << j);
+            if (GFAST) {
+                static int ngI[256]; int ntI = 0, totI = 0;
+                for (int x = 0; x < G; x++) { ngI[x] = gcostI(bmk[x]); ntI += ngI[x]; totI += gcI[x]; }
+                if (ntI <= totI || exp(0.5 * (totI - ntI) / Tt) > rg.d01()) { for (int x = 0; x < G; x++) gcI[x] = ngI[x]; } else SH = old;
+                continue;
+            }
             double nt = 0;
             static double ng[256];
             for (int x = 0; x < G; x++) { ng[x] = gcost(grp[x]); nt += ng[x]; }
             if (nt <= tot || exp((tot - nt) / Tt) > rg.d01()) { tot = nt; for (int x = 0; x < G; x++) gc[x] = ng[x]; } else SH = old;
+            continue;
+        }
+        if (GFAST) {
+            // 速い版: ブロックの目標のビット列を直接持ち (間接参照なし)、費用は 0.5 単位の整数で数える
+            int a = (int)(((u64)rg.u32() * (unsigned)G) >> 32), b2 = (int)(((u64)rg.u32() * (unsigned)G) >> 32);
+            unsigned rq = rg.u32();
+            int r = rq & 7, q = (rq >> 3) & 7;
+            if (a == b2 && r == q) continue;
+            swap(bmk[a][r], bmk[b2][q]);
+            int na = gcostI(bmk[a]), nb = a == b2 ? na : gcostI(bmk[b2]);
+            int d = na + (a == b2 ? 0 : nb) - gcI[a] - (a == b2 ? 0 : gcI[b2]);
+            if (d <= 0 || 0.5 * d < Tt * logU[rg.u32() & 4095]) { gcI[a] = na; if (a != b2) gcI[b2] = nb; swap(grp[a][r], grp[b2][q]); }
+            else swap(bmk[a][r], bmk[b2][q]);
             continue;
         }
         int a = rg.u32() % G, b2 = rg.u32() % G, r = rg.u32() % TB, q = rg.u32() % TB;
@@ -2618,6 +2658,7 @@ vector<PaperDef> designSkew() {
         if (d <= 0 || d < Tt * logU[rg.u32() & 4095]) { gc[a] = na; if (a != b2) gc[b2] = nb; tot += d; }
         else swap(grp[a][r], grp[b2][q]);
     }
+    if (GFAST) { tot = 0; for (int g = 0; g < G; g++) { gc[g] = gcost(grp[g]); tot += gc[g]; if (fabs(gc[g] - 0.5 * gcI[g]) > 1e-9) cerr << "SK gcostI mismatch" << endl; } }
     // 修復: 浅い窓で表示できないブロックを、目標の入れ替え 1 回で直す。だめなら浅い窓を深い側へ移す
     {
         auto shBad = [&](int g) { u64 nA, nB, nC, D1, E1; badMasks(grp[g], nA, nB, nC, D1, E1); return (nA | nB | nC) & SH; };
@@ -2705,8 +2746,12 @@ vector<PaperDef> designSkew() {
     // 区間: 重さごとの枚数 (重い順に並べたときの Σ 重さ × 位置。上 2 枚はどちらも 0.5 とみなす)
     int cntW[N][4], hasC[N][2];
     memset(cntW, 0, sizeof(cntW)); memset(hasC, 0, sizeof(hasC));
-    auto colAtPark = [&](int k) { int g = k / MB, x = k % MB; return (int)(tgt[grp[g][SK::CSRC[x]]] >> wr[rk[k]] & 1); };
-    auto colAtW = [&](int k, int w) { int g = k / MB, x = k % MB; return (int)(tgt[grp[g][SK::CSRC[x]]] >> w & 1); };
+    // 紙 k の色 (色の元の目標のビット列)。目標の入れ替えで直す
+    vector<u64> colK(NPp);
+    auto refreshColK = [&](int g) { for (int x = 0; x < MB; x++) colK[MB * g + x] = tgt[grp[g][SK::CSRC[x]]]; };
+    for (int g = 0; g < G; g++) refreshColK(g);
+    auto colAtPark = [&](int k) { return (int)(colK[k] >> wr[rk[k]] & 1); };
+    auto colAtW = [&](int k, int w) { return (int)(colK[k] >> w & 1); };
     const int PAIRE = (int)envd("AHC_SKPAIR", 1);
     auto expoCnt = [&](int n3, int n2, int n1) -> double {
         auto S = [](int a, int b) { return (double)(a + b - 1) * (b - a) / 2.0; };
@@ -2726,6 +2771,58 @@ vector<PaperDef> designSkew() {
     double KAP = envd("AHC_GKAPPA", 1.25), WMISS = envd("AHC_WMISS", 30.0);
     auto objv = [&]() { return sumC + KAP * expo + WMISS * missing + INFC * ordc; };
     double curv = objv();
+    // ---- 速い差分 (SKFAST=1、既定): 1 反復が約 140 ns → の大半は deltaMove の表引き (間の rank の数だけ) だった ----
+    // Dv[g][x][w]: 窓 w (深い窓) で紙 x の「使える/使えない」を入れ替えたときのセルの費用の変化。
+    //   rank の移動の差分は、間の rank の Dv の和 + 両端 2 つの表引きで出る。受理は数 % なので、受理のときだけ Dv を直す
+    // blkM[r]: rank r に紙を持つブロックの集合 (窓の入れ替えで状態の変わるブロック = rank a..b に紙を持つブロック)
+    const bool SKFAST = envd("AHC_SKFAST", 1) != 0;
+    static uint8_t dig[729][6];
+    for (int st = 0; st < 729; st++) for (int x = 0; x < MB; x++) dig[st][x] = (uint8_t)(st / SK::pw3[x] % 3);
+    // rank ごとの差分 (ブロック g、紙 x、rank r):
+    //   Ar: 状態 0/1 なら「使える/使えない」の入れ替え、状態 2 (駐車窓) なら 2 → 0 の費用の変化
+    //   Br: 状態 0/1 なら → 2、状態 2 なら 2 → 1 の費用の変化
+    //   PA: Ar の rank の累積和 (間の rank の和を 2 回の読み出しで出す)
+    // 値は UNC 単位の整数 (不可は SK::INFI)。UNC=0.5 なら INFI × UNC = INFC で、float の版と同じ判定になる
+    vector<array<array<int16_t, 64>, 6>> Ar(G), Br(G);
+    vector<array<int16_t, 64>> ccI(G);
+    const double UNI = UNCs;
+    auto fixRank = [&](int g, int r) {  // rank r のセル (cc, sumC) と Ar/Br を直す
+        int w = wr[r];
+        int st = stR[g][r], base = patC[g][w] * P3;
+        float v = SK::tbl[base + st];
+        sumC += v - cc[g][w]; cc[g][w] = v;
+        const int16_t* TI = SK::tblI + base + st;
+        int vi = TI[0]; ccI[g][w] = (int16_t)vi;
+        for (int x = 0; x < MB; x++) {
+            int d = dig[st][x], px = SK::pw3[x];
+            if (d == 0) { Ar[g][x][r] = (int16_t)(TI[px] - vi); Br[g][x][r] = (int16_t)(TI[2 * px] - vi); }
+            else if (d == 1) { Ar[g][x][r] = (int16_t)(TI[-px] - vi); Br[g][x][r] = (int16_t)(TI[px] - vi); }
+            else { Ar[g][x][r] = (int16_t)(TI[-2 * px] - vi); Br[g][x][r] = (int16_t)(TI[-px] - vi); }
+        }
+    };
+    // 累積和は受理のたびに作り直すと遅い (直列の足し算) ので、間の和はその場で 4 本に分けて足す (値は 0.5 の倍数なので順序で誤差は出ない)
+    auto fixPA = [&](int g, int from) { (void)g; (void)from; };
+    auto rangeSum = [&](const int16_t* A, int a, int b) -> int {  // A[a..b-1]
+        int s0 = 0, s1 = 0;
+        int r = a;
+        for (; r + 2 <= b; r += 2) { s0 += A[r]; s1 += A[r + 1]; }
+        if (r < b) s0 += A[r];
+        return s0 + s1;
+    };
+    // 2 枚の目標の相手 (上下の rank が同じだと不可)
+    int partN[6] = {0}, partL[6][2];
+    for (auto& pr : SK::PAIRS) { partL[pr[0]][partN[pr[0]]++] = pr[1]; partL[pr[1]][partN[pr[1]]++] = pr[0]; }
+    for (int g = 0; g < G; g++) {
+        for (int x = 0; x < MB; x++) { Ar[g][x].fill(0); Br[g][x].fill(0); }
+        for (int r = GS; r < N; r++) fixRank(g, r);
+        fixPA(g, 0);
+    }
+    uint32_t blkM[64]; uint8_t cntRB[64][32];
+    memset(blkM, 0, sizeof(blkM)); memset(cntRB, 0, sizeof(cntRB));
+    for (int k = 0; k < NPp; k++) { int r = rk[k], g = k / MB; if (cntRB[r][g]++ == 0) blkM[r] |= 1u << g; }
+    static double expT[16][16][16];
+    for (int a = 0; a < 16; a++) for (int b = 0; b < 16; b++) for (int c = 0; c < 16; c++) expT[a][b][c] = expoCnt(a, b, c);
+    auto expoRf = [&](int r) { int a = cntW[r][3], b = cntW[r][2], c = cntW[r][1]; return (a < 16 && b < 16 && c < 16) ? expT[a][b][c] : expoCnt(a, b, c); };
     auto moveRank = [&](int k, int nr) {
         int g = k / MB, r0 = rk[k], wk = SK::WGT[k % MB];
         ordc -= ordB(g);
@@ -2742,18 +2839,24 @@ vector<PaperDef> designSkew() {
         expo += expoR(r0) + (nr != r0 ? expoR(nr) : 0);
         missing += missR(r0) + (nr != r0 ? missR(nr) : 0);
         ordc += ordB(g);
+        if (--cntRB[r0][g] == 0) blkM[r0] &= ~(1u << g);
+        if (cntRB[nr][g]++ == 0) blkM[nr] |= 1u << g;
         int lo = min(r0, nr), hi = max(r0, nr);
-        for (int r = lo; r <= hi; r++) { int w = wr[r]; float v = cellVal(g, w); sumC += v - cc[g][w]; cc[g][w] = v; }
+        if (SKFAST) { for (int r = lo; r <= hi; r++) fixRank(g, r); fixPA(g, lo); }
+        else for (int r = lo; r <= hi; r++) { int w = wr[r]; float v = cellVal(g, w); sumC += v - cc[g][w]; cc[g][w] = v; }
     };
     // 書き込みなしの差分 (rank を一時的に変える)
     auto deltaMove = [&](int k, int nr) -> double {
         int g = k / MB, r0 = rk[k], x = k % MB;
         int lo = min(r0, nr), hi = max(r0, nr);
-        int o0 = ordB(g);
-        rk[k] = nr;
-        int o1 = ordB(g);
-        rk[k] = r0;
+        int o0 = 0, o1 = 0;
+        for (int i = 0; i < partN[x]; i++) { int ry = rk[MB * g + partL[x][i]]; o0 += ry == r0; o1 += ry == nr; }
         double d = 0;
+        if (SKFAST) {
+            // 間の rank は「使える/使えない」の入れ替え、両端は駐車窓 (状態 2) の出入り
+            int di = rangeSum(Ar[g][x].data(), lo + 1, hi) + Br[g][x][nr] + (nr > r0 ? Br[g][x][r0] : Ar[g][x][r0]);
+            return UNI * di + INFC * (o1 - o0);
+        }
         for (int r = max(lo, GS); r <= hi; r++) {
             int w = wr[r];
             int st = stR[g][r] + SK::pw3[x] * (sOf(nr, r) - sOf(r0, r));
@@ -2767,6 +2870,16 @@ vector<PaperDef> designSkew() {
     auto deltaSwapWin = [&](int a, int b2) -> double {
         int wa = wr[a], wb = wr[b2];
         double d = 0;
+        if (SKFAST) {
+            uint32_t m = 0;
+            for (int r = a; r <= b2; r++) m |= blkM[r];
+            int di = 0;
+            while (m) {
+                int g = __builtin_ctz(m); m &= m - 1;
+                di += SK::tblI[patC[g][wa] * P3 + stR[g][b2]] + SK::tblI[patC[g][wb] * P3 + stR[g][a]] - ccI[g][wa] - ccI[g][wb];
+            }
+            d = UNI * di;
+        } else
         for (int g = 0; g < G; g++) {
             if (stR[g][a] == stR[g][b2]) continue;
             d += SK::tbl[patC[g][wa] * P3 + stR[g][b2]] + SK::tbl[patC[g][wb] * P3 + stR[g][a]] - cc[g][wa] - cc[g][wb];
@@ -2788,6 +2901,14 @@ vector<PaperDef> designSkew() {
         for (int k : mem[a]) hasC[a][colAtPark(k)]++;
         for (int k : mem[b2]) hasC[b2][colAtPark(k)]++;
         missing += missR(a) + missR(b2);
+        if (SKFAST) {
+            uint32_t m = 0;
+            for (int r = a; r <= b2; r++) m |= blkM[r];
+            // rank a, b の窓 (模様) が全ブロックで変わる。セルの値が変わるのは m のブロックだけだが、Ar/Br は全ブロックで直す
+            (void)m;
+            for (int g = 0; g < G; g++) { fixRank(g, a); fixRank(g, b2); fixPA(g, a); }
+            return;
+        }
         for (int g = 0; g < G; g++) {
             if (stR[g][a] == stR[g][b2]) continue;
             for (int w : {wa, wb}) { float v = cellVal(g, w); sumC += v - cc[g][w]; cc[g][w] = v; }
@@ -2795,7 +2916,7 @@ vector<PaperDef> designSkew() {
     };
     // 目標の入れ替えの差分 (状態は変えない): 2 ブロックの全窓のセルと、色の元の目標が変わる紙の駐車色
     auto deltaSwapT = [&](int ga, int ra, int gb, int rb) -> double {
-        swap(grp[ga][ra], grp[gb][rb]);
+        swap(grp[ga][ra], grp[gb][rb]); refreshColK(ga); refreshColK(gb);
         int gl[2] = {ga, gb}, ng = ga == gb ? 1 : 2;
         double d = 0;
         for (int i = 0; i < ng; i++) {
@@ -2814,23 +2935,23 @@ vector<PaperDef> designSkew() {
         int rs[12], nr2 = 0;
         for (int i = 0; i < ng; i++) for (int x = 0; x < MB; x++) { int r = rk[MB * gl[i] + x]; bool f = false; for (int j = 0; j < nr2; j++) if (rs[j] == r) f = true; if (!f) rs[nr2++] = r; }
         int m0 = 0; for (int j = 0; j < nr2; j++) m0 += missR(rs[j]);
-        swap(grp[ga][ra], grp[gb][rb]);
+        swap(grp[ga][ra], grp[gb][rb]); refreshColK(ga); refreshColK(gb);
         for (int i = 0; i < ng; i++) for (int x = 0; x < MB; x++) hasC[rk[MB * gl[i] + x]][colAtPark(MB * gl[i] + x)]--;
-        swap(grp[ga][ra], grp[gb][rb]);
+        swap(grp[ga][ra], grp[gb][rb]); refreshColK(ga); refreshColK(gb);
         for (int i = 0; i < ng; i++) for (int x = 0; x < MB; x++) hasC[rk[MB * gl[i] + x]][colAtPark(MB * gl[i] + x)]++;
         int m1 = 0; for (int j = 0; j < nr2; j++) m1 += missR(rs[j]);
         for (int i = 0; i < ng; i++) for (int x = 0; x < MB; x++) hasC[rk[MB * gl[i] + x]][colAtPark(MB * gl[i] + x)]--;
-        swap(grp[ga][ra], grp[gb][rb]);
+        swap(grp[ga][ra], grp[gb][rb]); refreshColK(ga); refreshColK(gb);
         for (int i = 0; i < ng; i++) for (int x = 0; x < MB; x++) hasC[rk[MB * gl[i] + x]][colAtPark(MB * gl[i] + x)]++;
         return d + WMISS * (m1 - m0);
     };
     auto swapTargetsA = [&](int ga, int ra, int gb, int rb) {
         int gl[2] = {ga, gb}, ng = ga == gb ? 1 : 2;
         for (int i = 0; i < ng; i++) for (int x = 0; x < MB; x++) { int k = MB * gl[i] + x, r = rk[k]; missing -= missR(r); hasC[r][colAtPark(k)]--; missing += missR(r); }
-        swap(grp[ga][ra], grp[gb][rb]);
+        swap(grp[ga][ra], grp[gb][rb]); refreshColK(ga); refreshColK(gb);
         for (int i = 0; i < ng; i++) setPat(gl[i]);
         for (int i = 0; i < ng; i++) for (int x = 0; x < MB; x++) { int k = MB * gl[i] + x, r = rk[k]; missing -= missR(r); hasC[r][colAtPark(k)]++; missing += missR(r); }
-        for (int i = 0; i < ng; i++) for (int w = 0; w < N; w++) { int g = gl[i]; float v = cellVal(g, w); sumC += v - cc[g][w]; cc[g][w] = v; }
+        for (int i = 0; i < ng; i++) for (int w = 0; w < N; w++) { int g = gl[i]; if (SKFAST && rw[w] >= GS) fixRank(g, rw[w]); else { float v = cellVal(g, w); sumC += v - cc[g][w]; cc[g][w] = v; } if (SKFAST && w == N - 1) fixPA(g, 0); }
     };
     int TSW = (int)envd("AHC_TSW", 0);  // /32
     long long IT2 = (long long)envd("AHC_PIT", 4000000);
@@ -2838,10 +2959,15 @@ vector<PaperDef> designSkew() {
     double temp = T0;
     static float logT[65536];
     for (int i = 0; i < 65536; i++) logT[i] = (float)log((i + 0.5) / 65536.0);
-    int PSW = (int)envd("AHC_PSW", 8);
+    static float logT4[4096];  // L1 に乗る大きさ (65536 個の表は 256KB で L2 から読む)
+    for (int i = 0; i < 4096; i++) logT4[i] = (float)log((i + 0.5) / 4096.0);
+    int PSW = (int)envd("AHC_PSW", envd("AHC_SKFAST", 1) != 0 ? 12 : 8);  // /32: 窓の入れ替え (v4 は 12、v3 は 8)
     int DEEPN = N - GS;
     double SATL = envd("AHC_PSTOP", 1.15);
     long long it = 0;
+    static long long acS[4][2];
+    const int SKBENCH = (int)envd("AHC_SKBENCH", 0);
+    const int FARW = (int)envd("AHC_FARW", 1);  // 窓の入れ替えのうち遠い rank どうしの割合 (/4)
     const double tP0 = since0(), tP1 = max(tP0 + 0.02, DEND);
     for (; DTIME || it < IT2; it++) {
         if ((it & 1023) == 0) {
@@ -2854,8 +2980,11 @@ vector<PaperDef> designSkew() {
                 if (since0() > SATL) break;
             }
         }
+        // 剰余 (実行時の割り算) を避ける: [0, n) の一様乱数を 32bit の掛け算で (SKFAST のとき)
+#define RNGR(n) (SKFAST ? (int)(((u64)rg.u32() * (unsigned)(n)) >> 32) : (int)(rg.u32() % (unsigned)(n)))
         unsigned rr = rg.u32() & 31;
-        double thr = curv - temp * logT[rg.u32() & 65535];
+        double thr = SKFAST ? curv - temp * logT4[rg.u32() & 4095] : curv - temp * logT[rg.u32() & 65535];
+        if (SKBENCH) thr = -1e18;
         if ((int)rr >= 32 - TSW) {
             int i1 = rg.u32() % P_, j1 = rg.u32() % P_;
             if (i1 == j1) continue;
@@ -2865,29 +2994,31 @@ vector<PaperDef> designSkew() {
             continue;
         }
         if ((int)rr < PSW) {
-            int a = GS + rg.u32() % DEEPN, b2;
-            if (rg.u32() & 3) { b2 = a + 1 + rg.u32() % 5; if (b2 >= N) continue; } else { b2 = GS + rg.u32() % DEEPN; if (b2 == a) continue; }
+            int a = GS + RNGR(DEEPN), b2;
+            if ((rg.u32() & 3) >= (unsigned)FARW) { b2 = a + 1 + rg.u32() % 5; if (b2 >= N) continue; } else { b2 = GS + RNGR(DEEPN); if (b2 == a) continue; }
             if (a > b2) swap(a, b2);
             double nv = curv + deltaSwapWin(a, b2);
-            if (nv <= thr) { swapWin(a, b2); curv = objv(); }
+            acS[0][0]++;
+            if (nv <= thr) { swapWin(a, b2); curv = objv(); acS[0][1]++; }
         } else if (rr & 1) {
-            int k = rg.u32() % NPp, r0 = rk[k];
-            int nr = (rg.u32() & 1) ? GS + (int)(rg.u32() % DEEPN) : r0 + (int)(rg.u32() % 7) - 3;
+            int k = RNGR(NPp), r0 = rk[k];
+            int nr = (rg.u32() & 1) ? GS + (int)(RNGR(DEEPN)) : r0 + (int)(rg.u32() % 7) - 3;
             if (nr < GS || nr >= N || nr == r0) continue;
             int wk = SK::WGT[k % MB];
             int c0 = colAtPark(k), c1 = colAtW(k, wr[nr]);
             // 区間の掘り出しと色の欠けの差分
-            double e0 = expoR(r0) + expoR(nr);
+            double e0 = expoRf(r0) + expoRf(nr);
             cntW[r0][wk]--; cntW[nr][wk]++;
-            double e1 = expoR(r0) + expoR(nr);
+            double e1 = expoRf(r0) + expoRf(nr);
             cntW[r0][wk]++; cntW[nr][wk]--;
             int h00 = hasC[r0][0] - (c0 == 0), h01 = hasC[r0][1] - (c0 == 1);
             int h10 = hasC[nr][0] + (c1 == 0), h11 = hasC[nr][1] + (c1 == 1);
             int dmiss = (h00 == 0) + (h01 == 0) + (h10 == 0) + (h11 == 0) - missR(r0) - missR(nr);
             double nv = curv + deltaMove(k, nr) + KAP * (e1 - e0) + WMISS * dmiss;
-            if (nv <= thr) { moveRank(k, nr); curv = objv(); }
+            acS[1][0]++; acS[3][0] += abs(nr - r0);
+            if (nv <= thr) { moveRank(k, nr); curv = objv(); acS[1][1]++; }
         } else {
-            int k1 = rg.u32() % NPp, k2 = rg.u32() % NPp;
+            int k1 = RNGR(NPp), k2 = RNGR(NPp);
             int r1 = rk[k1], r2 = rk[k2];
             if (r1 == r2) continue;
             if (k1 / MB == k2 / MB) {
@@ -2898,27 +3029,51 @@ vector<PaperDef> designSkew() {
             }
             // 別ブロックの紙どうし: セルの差分は独立。区間の重さと駐車色は 2 つの rank で数え直す
             int w1 = SK::WGT[k1 % MB], w2 = SK::WGT[k2 % MB];
-            double e0 = expoR(r1) + expoR(r2);
+            double e0 = expoRf(r1) + expoRf(r2);
             cntW[r1][w1]--; cntW[r1][w2]++; cntW[r2][w2]--; cntW[r2][w1]++;
-            double e1 = expoR(r1) + expoR(r2);
+            double e1 = expoRf(r1) + expoRf(r2);
             cntW[r1][w1]++; cntW[r1][w2]--; cntW[r2][w2]++; cntW[r2][w1]--;
             int ca1 = colAtPark(k1), ca2 = colAtPark(k2), cb1 = colAtW(k1, wr[r2]), cb2 = colAtW(k2, wr[r1]);
             int h10 = hasC[r1][0] - (ca1 == 0) + (cb2 == 0), h11 = hasC[r1][1] - (ca1 == 1) + (cb2 == 1);
             int h20 = hasC[r2][0] - (ca2 == 0) + (cb1 == 0), h21 = hasC[r2][1] - (ca2 == 1) + (cb1 == 1);
             int dmiss = (h10 == 0) + (h11 == 0) + (h20 == 0) + (h21 == 0) - missR(r1) - missR(r2);
             double nv = curv + deltaMove(k1, r2) + deltaMove(k2, r1) + KAP * (e1 - e0) + WMISS * dmiss;
-            if (nv <= thr) { moveRank(k1, r2); moveRank(k2, r1); curv = objv(); }
+            acS[2][0]++;
+            if (nv <= thr) { moveRank(k1, r2); moveRank(k2, r1); curv = objv(); acS[2][1]++; }
         }
     }
+    const double tPend = since0();
+    if (getenv("AHC_SKCHECK") && SKFAST) {
+        int bad = 0;
+        for (int g = 0; g < G; g++) {
+            for (int r = GS; r < N; r++) {
+                int w = wr[r], st = stR[g][r], base = patC[g][w] * P3;
+                if (SK::tbl[base + st] != cc[g][w]) bad++;
+                int st2 = 0; for (int x = 0; x < MB; x++) st2 += SK::pw3[x] * sOf(rk[MB * g + x], r); if (st2 != st) bad++;
+                for (int x = 0; x < MB; x++) {
+                    int d = dig[st][x], px = SK::pw3[x]; float v = cc[g][w];
+                    (void)v;
+                    const int16_t* TI = SK::tblI + base + st; int vi = TI[0];
+                    int ea = d == 0 ? TI[px] - vi : d == 1 ? TI[-px] - vi : TI[-2 * px] - vi;
+                    int eb = d == 0 ? TI[2 * px] - vi : d == 1 ? TI[px] - vi : TI[-px] - vi;
+                    if (ea != Ar[g][x][r] || eb != Br[g][x][r] || vi != ccI[g][w]) bad++;
+                }
+            }
+
+        }
+        for (int r = 0; r < N; r++) { uint32_t m = 0; for (int k = 0; k < NPp; k++) if (rk[k] == r) m |= 1u << (k / MB); if (m != blkM[r]) bad++; }
+        cerr << "SK fast check bad=" << bad << endl;
+    }
+    if (getenv("AHC_SKSTAT")) cerr << "SK accept: win " << acS[0][1] << "/" << acS[0][0] << " move " << acS[1][1] << "/" << acS[1][0] << " (avg span " << (double)acS[3][0] / max(1LL, acS[1][0]) << ") swap " << acS[2][1] << "/" << acS[2][0] << endl;
     // 修復: 不可能なセル・rank の重なり・色の欠けが残るなら、紙の rank 変更 / rank 交換 / 目標の入れ替えで直す
     auto badBlock = [&](int g) { double s = 0; for (int w = 0; w < N; w++) s += cc[g][w]; return s >= INFC * 0.5 || ordB(g) > 0; };
     auto swapTargets = [&](int ga, int ra, int gb, int rb) {
         int gl[2] = {ga, gb}, ng = ga == gb ? 1 : 2;
         for (int i = 0; i < ng; i++) for (int x = 0; x < MB; x++) { int k = MB * gl[i] + x, r = rk[k]; missing -= missR(r); hasC[r][colAtPark(k)]--; missing += missR(r); }
-        swap(grp[ga][ra], grp[gb][rb]);
+        swap(grp[ga][ra], grp[gb][rb]); refreshColK(ga); refreshColK(gb);
         for (int i = 0; i < ng; i++) setPat(gl[i]);
         for (int i = 0; i < ng; i++) for (int x = 0; x < MB; x++) { int k = MB * gl[i] + x, r = rk[k]; missing -= missR(r); hasC[r][colAtPark(k)]++; missing += missR(r); }
-        for (int i = 0; i < ng; i++) for (int w = 0; w < N; w++) { int g = gl[i]; float v = cellVal(g, w); sumC += v - cc[g][w]; cc[g][w] = v; }
+        for (int i = 0; i < ng; i++) for (int w = 0; w < N; w++) { int g = gl[i]; if (SKFAST && rw[w] >= GS) fixRank(g, rw[w]); else { float v = cellVal(g, w); sumC += v - cc[g][w]; cc[g][w] = v; } if (SKFAST && w == N - 1) fixPA(g, 0); }
     };
     for (int rep = 0; rep < 100; rep++) {
         int bad = -1;
@@ -2967,6 +3122,56 @@ vector<PaperDef> designSkew() {
         // 検算: 一から数え直す
         double s = 0; for (int g = 0; g < G; g++) for (int w = 0; w < N; w++) s += cellVal(g, w);
         if (fabs(s - sumC) > 1e-2 * max(1.0, fabs(s))) cerr << "SK sumC mismatch incr=" << sumC << " full=" << s << endl;
+    }
+    // N5n: 単独紙 F の目標どうしを入れ替えて、覆えない窓の色をそろえる (第32回)。
+    // F は自分の目標だけに使うので、入れ替えてもどのセルの費用も変わらない (模様の 7 番目のビットは F の色の元)。
+    // 変わるのは「F の rank より深い窓で、その目標が覆えない」ことの色だけ。窓ごとの覆えない目標の数 n と黒の数 W から
+    // 色の混ざり Σ 2W(n−W)/(n−1) を減らす入れ替えを、駐車色の欠けを増やさない範囲で山登りする
+    long long n5nSwaps = 0; double n5nGain = 0;
+    if (envd("AHC_N5N", 1) != 0) {
+        int nU[64], wU[64];
+        memset(nU, 0, sizeof(nU)); memset(wU, 0, sizeof(wU));
+        for (int g = 0; g < G; g++) for (int w = 0; w < N; w++) {
+            if (rw[w] < GS) continue;
+            int m = SK::tblM[cellIdx(g, w)];
+            for (int t = 0; t < TB; t++) {
+                bool cov = false;
+                for (int i = 0; i < 2; i++) { int x = SK::STK[t][i]; if (x >= 0 && (m >> x & 1)) cov = true; }
+                if (!cov) { nU[w]++; wU[w] += (int)(tgt[grp[g][t]] >> w & 1); }
+            }
+        }
+        auto fmix = [](int n, int W) { return n > 1 ? 2.0 * W * (n - W) / (n - 1) : 0.0; };
+        const double sumC0 = sumC;
+        for (int pass = 0; pass < 20; pass++) {
+            bool imp = false;
+            for (int g1 = 0; g1 < G; g1++) for (int g2 = g1 + 1; g2 < G; g2++) {
+                int k1 = MB * g1 + 5, k2 = MB * g2 + 5, r1 = rk[k1], r2 = rk[k2];
+                int a1 = grp[g1][7], a2 = grp[g2][7];
+                // 覆えない窓: rank > r なら F の目標は覆えない。rank が (lo, hi] の窓だけ、浅い側のブロックの目標が覆えない
+                int lo = min(r1, r2), hi = max(r1, r2);
+                int aLo = r1 < r2 ? a1 : a2, aHi = r1 < r2 ? a2 : a1;  // 今は aLo が覆えない → 入れ替え後は aHi
+                double d = 0;
+                for (int r = lo + 1; r <= hi; r++) {
+                    int w = wr[r];
+                    int dW = (int)(tgt[aHi] >> w & 1) - (int)(tgt[aLo] >> w & 1);
+                    if (dW) d += fmix(nU[w], wU[w] + dW) - fmix(nU[w], wU[w]);
+                }
+                if (d > -1e-9) continue;
+                // 駐車色の欠け
+                int w1 = wr[r1], w2 = wr[r2];
+                int c1o = (int)(tgt[a1] >> w1 & 1), c1n = (int)(tgt[a2] >> w1 & 1), c2o = (int)(tgt[a2] >> w2 & 1), c2n = (int)(tgt[a1] >> w2 & 1);
+                int m0 = missR(r1) + (r2 != r1 ? missR(r2) : 0);
+                hasC[r1][c1o]--; hasC[r1][c1n]++; hasC[r2][c2o]--; hasC[r2][c2n]++;
+                int m1 = missR(r1) + (r2 != r1 ? missR(r2) : 0);
+                hasC[r1][c1o]++; hasC[r1][c1n]--; hasC[r2][c2o]++; hasC[r2][c2n]--;
+                if (m1 > m0) continue;
+                for (int r = lo + 1; r <= hi; r++) { int w = wr[r]; wU[w] += (int)(tgt[aHi] >> w & 1) - (int)(tgt[aLo] >> w & 1); }
+                swapTargets(g1, 7, g2, 7);
+                n5nSwaps++; n5nGain += d; imp = true;
+            }
+            if (!imp) break;
+        }
+        if (fabs(sumC - sumC0) > 1e-6) cerr << "SK N5n changed cell cost " << sumC0 << " -> " << sumC << endl;
     }
     deskFlips = sumC / P_; deskExpo = expo / P_; deskMissing = missing;
     // ---------- 3) 紙の生成 ----------
@@ -3019,10 +3224,10 @@ vector<PaperDef> designSkew() {
         double sS = 0; for (int k = 0; k < NPp; k++) sS += __builtin_popcountll(sup[k]);
         double avR[4] = {0, 0, 0, 0}; int nR[4] = {0, 0, 0, 0};
         for (int k = 0; k < NPp; k++) { avR[SK::WGT[k % MB]] += rk[k]; nR[SK::WGT[k % MB]]++; }
-        cerr << "SK time: groupSA=" << tGroupSA << " total=" << chrono::duration<double>(chrono::steady_clock::now() - T0c).count() << endl;
+        cerr << "SK time: park=" << tPend - tP0 << " nsPerIt=" << (tPend - tP0) / max(1LL, it) * 1e9 << " groupSA=" << tGroupSA << " total=" << chrono::duration<double>(chrono::steady_clock::now() - T0c).count() << endl;
         cerr << "SK design: GS=" << GS << " groupObj=" << tot / G << " groupIt=" << itG << " SAit=" << it << " deskFlips=" << deskFlips << " deskExpo=" << deskExpo
              << " desk=" << deskFlips + deskExpo + 3.0 << " unc/target=" << (double)uncTot / P_ << " missing=" << missing << " inf=" << deskInf << " shErr=" << deskShErr
-             << " ordc=" << ordc << " avgSupp=" << sS / NPp << " avgRank w3/w2/w1=" << avR[3] / max(1, nR[3]) << "/" << avR[2] / max(1, nR[2]) << "/" << avR[1] / max(1, nR[1])
+             << " ordc=" << ordc << " n5nSwaps=" << n5nSwaps << " n5nGain/order=" << n5nGain / P_ << " avgSupp=" << sS / NPp << " avgRank w3/w2/w1=" << avR[3] / max(1, nR[3]) << "/" << avR[2] / max(1, nR[2]) << "/" << avR[1] / max(1, nR[1])
              << " capByRank=" << rkS << endl;
     }
     return papers;
@@ -3944,7 +4149,7 @@ int main() {
     LOCAL = (int)envd("AHC_LOCAL", 0);
     SINGLE_ALL = (int)envd("AHC_SALL", 0);
     double TLIM = envd("AHC_TL", 1.75);
-    double PLANTL = envd("AHC_PLANTL", 1.75);  // 07b: 計画をこの時刻 (プログラム開始から) までに終える見込みで候補の数を減らす
+    double PLANTL = envd("AHC_PLANTL", 1.65);  // 07b: 計画をこの時刻 (プログラム開始から) までに終える見込みで候補の数を減らす
     MODE = (int)envd("AHC_MODE", 2);
     GROUPM = (int)envd("AHC_M", 2);
     SZMAX = (int)envd("AHC_SZMAX", 64);
