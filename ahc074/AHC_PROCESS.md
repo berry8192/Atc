@@ -46,6 +46,8 @@
      → `python3 atcoder_submit.py submit ahcXXX ahcXXX_a X.cc --lang 6017`（oj の Cookie を流用して直接 POST）
    - `python3 atcoder_submit.py status ahcXXX` で提出結果、`langs ahcXXX` で言語 ID（6017 = C++23 GCC 15.2）
    - 長期AHCは**提出間隔30分以上**
+   - `python3 atcoder_submit.py standings ahcXXX [--div with_ai|human_only]`: 部門別順位表の自分の順位・1ケースあたり順位スコア・
+     上位と分布を表示し、`standings/` に JSON スナップショットを保存（提出のたび・1日数回取る。後から順位推移を振り返れる）
 7. 部門・GP 条件を確認: With AI 部門は終了後1週間以内に解説タブへ AI 利用方法の解説投稿が GP30 の条件
    （https://atcoder.jp/posts/long-ahc-divisions-2026）→ `LOG.md` を解説の素材として残す
 
@@ -141,6 +143,7 @@
 - 2026-10-31 (AHC074): 初版。test.sh 並列化・best.txt・analyze.py（疑似順位スコア）を導入
 - 2026-10-31 (AHC074): HTML レポート、atcoder_submit.py（oj のパース失敗回避）、提出間隔・With AI 解説義務を追記
 - 2026-10-31 (AHC074): 作成物はすべて `ahcXXX/` 配下に置く方針に変更（ユーザー指示）
+- 2026-10-31 (AHC074): 順位表取得（部門別 JSON `/standings/<div>/json`）とスナップショット保存を追加
 - 2026-10-31 (AHC074): 探索期は新方針も OK 待ちなしで着手（人間の指示）、モデル配分（Opus 司令塔 / Sonnet 実装）を追記
 - 2026-10-31 (AHC074): 探索ツリー `TREE.md` を導入し HTML レポートに表示（人間の「枝葉が伸びるグラフ」イメージ）
 - 2026-10-31 (AHC074): 役割分担を With AI 向けに改訂（大方針のみ人間 OK、方針内は Claude 自律）、途中提出を解禁
