@@ -1,4 +1,4 @@
-// rw_share.cc — ランダム枝探索 第10回: 09_probe.cc の写し + 設計の書き出し（AHC_DUMP=1）。既定の出力は 09_probe と同一
+// rw_share.cc — ランダム枝探索 第10・12・14回: 09_probe.cc の写し + 計測。AHC_DUMP=1 設計の書き出し（第10回）、AHC_NCI=1 範囲塗りの連続の制約を外した理想（第12回）、AHC_EXF=1 反転直前の 1〜2 手の総当たり（第14回）。既定の出力は 09_probe と同一
 // 06_range_paint: 03_paint_search v3 の方策を「範囲塗りの計画」(solvePlan, AHC_PLAN=1 既定) に置き換えたもの。
 //  - Phase A: 主ステンシル M を塗る前に、他のステンシルを「ランク θ の区間の直上」へ差し込む (範囲塗り)。
 //    M が後で上に来るので supp(M) の窓は不一致でよい → 駐車窓が M に覆われるステンシルも使え、駐車窓で一致しなくてよい。
@@ -2704,6 +2704,101 @@ vector<pair<int, int>> solveGroup(u64 T, int b) {
             }
         }
         fprintf(stderr, "NCI %d %lld %lld %lld %lld\n", __builtin_popcountll(bad0), sv[0], pk[0], sv[1], pk[1]);
+    }
+    if (getenv("AHC_EXF")) {
+        // 第14回: 反転の直前の状態から、1〜2 手の任意の差し込み（見えている紙、主より下の任意の深さ）で
+        // 「手数 + 区間の外に出た紙の数（あとで戻す 1 手）+ 残りの誤り（反転 1 手ずつ）」が反転だけより小さくなるかを総当たり
+        static int ordv[K], tmp[K], tmp2[K];
+        for (int i = 0; i < K; i++) ordv[i] = s.ord[i];
+        static char isMain[K];
+        for (int k = 0; k < K; k++) isMain[k] = 0;
+        for (int q : ML) isMain[q] = 1;
+        auto evalO = [&](const int* o, char* vis, int& wrongOut, int& dispOut) {
+            u64 cov = 0, col = 0, topOut = 0;
+            int lowMain = -1;
+            static int prevRank[K];
+            for (int i = 0; i < K; i++) {
+                int k = o[i];
+                u64 nw = supp[k] & ~cov;
+                if (vis) vis[k] = nw != 0;
+                col |= colr[k] & nw; cov |= supp[k];
+                if (isMain[k]) lowMain = i;
+            }
+            // 区間の外にいる紙（下の LNDS で外れた紙）を一番上に持つ窓で誤っているものは、直すのに 2 手（別の紙を差し込む + 戻す）と数える
+            (void)prevRank; (void)topOut;
+            wrongOut = __builtin_popcountll(col ^ T);
+            // 区間の外 = 主以外の紙を rank の非減少順に並べ直すのに動かす最小枚数 = 枚数 − 最長非減少部分列
+            static int tails[K]; int L = 0, cnt = 0;
+            for (int i = lowMain + 1; i < K; i++) {
+                int k = o[i]; if (!supp[k] || isMain[k]) continue;
+                int r = rankOfWin[anchorWin[k]]; cnt++;
+                int pos = upper_bound(tails, tails + L, r) - tails;
+                tails[pos] = r; if (pos == L) L++;
+            }
+            int d = cnt - L;
+            {
+                // 外にいる紙の近似: 上にある非主の紙の rank の最大より自分の rank が小さい紙（深い区間より下にいる）か、
+                // 自分より rank の大きい紙の直上〜区間の外に差し込まれた紙（下の最初の非主の紙の rank が自分より大きく、上の紙の rank も自分より大きい）
+                u64 cov2 = 0, extra = 0;
+                for (int i = 0; i < K; i++) {
+                    int k = o[i];
+                    u64 nw = supp[k] & ~cov2; cov2 |= supp[k];
+                    if (isMain[k] || !nw) continue;
+                    int r = rankOfWin[anchorWin[k]];
+                    // 見えている窓のうち自分の駐車窓でない窓に見えていれば、区間の外（範囲塗り）として扱う
+                    u64 own = 1ULL << anchorWin[k];
+                    u64 bad = (colr[k] ^ T) & nw & ~own;
+                    if (nw & ~own) extra += __builtin_popcountll(bad);
+                    (void)r;
+                }
+                wrongOut += (int)extra;  // その窓は 2 手と数える（1 手分を上乗せ）
+            }
+            dispOut = d;
+            return lowMain;
+        };
+        static char vis0[K], vis1[K];
+        int W0, D0; int lm0 = evalO(ordv, vis0, W0, D0);
+        int best1 = 0, best2 = 0;
+        if (W0 >= 2) {
+            vector<pair<int, pair<int, int>>> firsts;  // (cost, (k, d))
+            for (int k = 0; k < K; k++) {
+                if (!vis0[k] || isMain[k] || !supp[k]) continue;
+                int n = 0; for (int i = 0; i < K; i++) if (ordv[i] != k) tmp[n++] = ordv[i];
+                for (int dpos = lm0; dpos < K; dpos++) {  // 主より下（主は k を除いた並びで lm0 未満に収まる）
+                    int m = 0; for (int i = 0; i < K - 1; i++) { if (i == dpos) tmp2[m++] = k; tmp2[m++] = tmp[i]; } if (dpos == K - 1) tmp2[m++] = k;
+                    int W1, D1; evalO(tmp2, nullptr, W1, D1);
+                    int c = 1 + (D1 - D0) + W1;
+                    firsts.push_back({c, {k, dpos}});
+                    if (W0 - c > best1 && getenv("AHC_EXFDBG")) {
+                        int ra = dpos > 0 ? rankOfWin[anchorWin[tmp2[dpos - 1]]] : -1, rb = dpos + 1 < K ? rankOfWin[anchorWin[tmp2[dpos + 1]]] : -1;
+                        fprintf(stderr, "EXFD W0=%d k=%d painted=%d rank=%d from=%d to=%d nbr=%d/%d W1=%d dD=%d lowMain=%d\n", W0, k, (int)painted[k], rankOfWin[anchorWin[k]], (int)s.pos[k], dpos, ra, rb, W1, D1 - D0, lm0);
+                    }
+                    best1 = max(best1, W0 - c);
+                }
+            }
+            if (W0 >= 4) {
+                sort(firsts.begin(), firsts.end());
+                int lim = min((int)firsts.size(), 4);
+                for (int f = 0; f < lim; f++) {
+                    int k = firsts[f].second.first, dpos = firsts[f].second.second;
+                    int n = 0; for (int i = 0; i < K; i++) if (ordv[i] != k) tmp[n++] = ordv[i];
+                    static int o1[K]; int m = 0; for (int i = 0; i < K - 1; i++) { if (i == dpos) o1[m++] = k; o1[m++] = tmp[i]; } if (dpos == K - 1) o1[m++] = k;
+                    int W1, D1; int lm1 = evalO(o1, vis1, W1, D1);
+                    for (int k2 = 0; k2 < K; k2++) {
+                        if (!vis1[k2] || isMain[k2] || !supp[k2]) continue;
+                        int n2 = 0; for (int i = 0; i < K; i++) if (o1[i] != k2) tmp[n2++] = o1[i];
+                        for (int d2 = lm1; d2 < K; d2++) {
+                            if (d2 > lm1 && d2 < K - 1 && anchorWin[tmp[d2 - 1]] == anchorWin[tmp[d2]] && anchorWin[k2] != anchorWin[tmp[d2]]) continue;  // 区間の中ほどは自区間のときだけ
+                            int mm = 0; for (int i = 0; i < K - 1; i++) { if (i == d2) tmp2[mm++] = k2; tmp2[mm++] = tmp[i]; } if (d2 == K - 1) tmp2[mm++] = k2;
+                            int W2, D2; evalO(tmp2, nullptr, W2, D2);
+                            int c = 2 + (D2 - D0) + W2;
+                            best2 = max(best2, W0 - c);
+                        }
+                    }
+                }
+            }
+        }
+        fprintf(stderr, "EXF %d %d %d %d\n", W0, D0, best1, max(best1, best2));
     }
     // 3. 反転
     static int GENFLIP = (int)envd("AHC_GENFLIP", 0);
