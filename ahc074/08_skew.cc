@@ -5,6 +5,9 @@
 //    rank・窓の順番の焼きなまし (rank ごとの紙の状態を 3 進数で持ち、評価してから適用、400 万反復)。浅い窓 14
 //  - 計画は 07b と同じ。区間へ戻す位置の評価に WEXP × (Σ 重さ × 位置 の増え) を足した (AHC_WEXP=0.05)
 //  - AHC_FORM=4 で 07b と同じ設計・同じ出力 (4 目標 3 枚)。詳細と測定は notes_08skew.md
+//  - v3: 設計を時間で決める (開始から 1.35s まで、組分け 55% / 駐車 45%、AHC_DEND / AHC_GFRAC)。焼きなましの温度を
+//    組分け 3.0→0.5、駐車 1.5→0.1 に (07 の 0.02 は低すぎた)。計画の締め切り 1.75s (AHC_PLANTL)
+//    v1 と同じ出力: AHC_DTIME=0 AHC_GT0=4 AHC_GT1=0.02 AHC_PT0=3 AHC_PT1=0.02 AHC_PLANTL=1.6
 // 07b_group_plan: 07_group (v5) の注文ごとの計画 (solveGroup) に「近道の候補」を足したもの。設計は 07 と同一。
 //  - 注文ごとに複数の計画 (候補) を状態のコピーの上で最後まで模擬し、表示が目標と一致し・見えない紙を動かさず・
 //    帳簿 (区間にいる紙は rank 順、塗り済みの紙は自分の区間より上) が整っているものの中から
@@ -13,7 +16,7 @@
 //    p=主の前の被せ、r=外すを省く、a=範囲塗り Phase A を省く (主を先に)、B=Phase B で主の駐車窓を避けない (07 の制限を外す)、
 //    R=反転の段で外す紙も範囲の位置へ移す (REPOS)。AHC_VARS=0 AHC_PNU=0 AHC_REPTH=0 で 07 と同じ出力
 //  - applyMove の上位 3 枚を差分更新して計画 1 回を約 2.7 倍速くした (結果は同一、AHC_VERIFY=1 で素朴な再生と照合)
-//  - 時間: 計画を開始から 1.6s (AHC_PLANTL) までに終える見込みで、足りない注文だけ候補の数を減らす
+//  - 時間: 計画を開始から 1.75s (AHC_PLANTL) までに終える見込みで、足りない注文だけ候補の数を減らす
 //  詳細と測定は notes_07b.md
 // 06_range_paint: 03_paint_search v3 の方策を「範囲塗りの計画」(solvePlan, AHC_PLAN=1 既定) に置き換えたもの。
 //  - Phase A: 主ステンシル M を塗る前に、他のステンシルを「ランク θ の区間の直上」へ差し込む (範囲塗り)。
@@ -1257,7 +1260,8 @@ vector<pair<int, int>> solveAnchor(u64 T, int b) {
 static const double PLAN_DEFAULT_L2TH = -0.5;
 int GROUP;
 int FORM = 8;
-double WEXP = 0.2;  // 08: 区間へ戻す位置の評価に足す「Σ 重さ × 位置」の増えの重み
+double WEXP = 0.2;
+int RETMODE = 0;  // 1: 区間へ戻す位置を、並び全体の Σ 重さ × 位置 (上 2 枚は 0.5) で数える (第24回の厳密解の形)  // 08: 区間へ戻す位置の評価に足す「Σ 重さ × 位置」の増えの重み
 int PLAN, PHASEA, L2MAX, LAZY, FLOATON, REPOS;
 double MISW, REPTH, L2THB, LAW;
 int REINSCOV; double REINSC, REINSU, REINSU2; double TBV, TBW; int PAIR, PAIRN; double PAIRTH; bool DBG_TRACE = false, DBG_3 = false;
@@ -2575,13 +2579,27 @@ vector<PaperDef> designSkew() {
     double tot = 0;
     for (int g = 0; g < G; g++) { gc[g] = gcost(grp[g]); tot += gc[g]; }
     long long IT1 = (long long)envd("AHC_GIT", 20000000);  // 8 目標のブロックは組分けの収束が遅いので 07 の 2 倍
-    double T0g = envd("AHC_GT0", 4.0), T1g = envd("AHC_GT1", 0.02);
+    // 08 v2: 終わりの温度 0.02 は低すぎて後半の反復が無駄だった (費用は 0.5 刻み)。3.0 → 0.5 で組分けの目的 26.7 → 25.8
+    double T0g = envd("AHC_GT0", 3.0), T1g = envd("AHC_GT1", 0.5);
     int SHSW = (int)envd("AHC_SHSW", 16);
     double Tt = T0g;
     static float logU[4096];
     for (int i = 0; i < 4096; i++) logU[i] = (float)-log((i + 0.5) / 4096.0);
-    for (long long it = 0; it < IT1; it++) {
-        if ((it & 255) == 0) Tt = T0g * pow(T1g / T0g, (double)it / IT1);
+    // 時間で決める版 (DTIME=1、既定): 組分けと駐車の焼きなましを開始から DEND 秒までに終える。
+    // 組分けに残り時間の GFRAC、駐車に残り。温度は経過時間の割合で下げる。DTIME=0 は v1 (反復回数で決める)
+    const bool DTIME = envd("AHC_DTIME", 1) != 0;
+    const double DEND = envd("AHC_DEND", 1.35), GFRAC = envd("AHC_GFRAC", 0.55);
+    auto since0 = [&]() { return chrono::duration<double>(chrono::steady_clock::now() - PROG_T0).count(); };
+    const double tG0 = since0(), tG1 = tG0 + GFRAC * max(0.05, DEND - tG0);
+    long long itG = 0;
+    for (long long it = 0; DTIME || it < IT1; it++) {
+        if ((it & 255) == 0) {
+            double prog;
+            if (DTIME) { prog = (since0() - tG0) / (tG1 - tG0); if (prog >= 1) break; }
+            else prog = (double)it / IT1;
+            Tt = T0g * pow(T1g / T0g, prog);
+        }
+        itG = it;
         if (GS > 0 && GS < N && (int)(rg.u32() & 1023) < SHSW) {
             int i = rg.u32() % N, j = rg.u32() % N;
             if (((SH >> i) & 1) == ((SH >> j) & 1)) continue;
@@ -2816,7 +2834,7 @@ vector<PaperDef> designSkew() {
     };
     int TSW = (int)envd("AHC_TSW", 0);  // /32
     long long IT2 = (long long)envd("AHC_PIT", 4000000);
-    double T0 = envd("AHC_PT0", 3.0), T1 = envd("AHC_PT1", 0.02);
+    double T0 = envd("AHC_PT0", 1.5), T1 = envd("AHC_PT1", 0.1);
     double temp = T0;
     static float logT[65536];
     for (int i = 0; i < 65536; i++) logT[i] = (float)log((i + 0.5) / 65536.0);
@@ -2824,10 +2842,17 @@ vector<PaperDef> designSkew() {
     int DEEPN = N - GS;
     double SATL = envd("AHC_PSTOP", 1.15);
     long long it = 0;
-    for (; it < IT2; it++) {
+    const double tP0 = since0(), tP1 = max(tP0 + 0.02, DEND);
+    for (; DTIME || it < IT2; it++) {
         if ((it & 1023) == 0) {
-            temp = T0 * pow(T1 / T0, (double)it / IT2);
-            if (chrono::duration<double>(chrono::steady_clock::now() - PROG_T0).count() > SATL) break;
+            if (DTIME) {
+                double prog = (since0() - tP0) / (tP1 - tP0);
+                if (prog >= 1) break;
+                temp = T0 * pow(T1 / T0, prog);
+            } else {
+                temp = T0 * pow(T1 / T0, (double)it / IT2);
+                if (since0() > SATL) break;
+            }
         }
         unsigned rr = rg.u32() & 31;
         double thr = curv - temp * logT[rg.u32() & 65535];
@@ -2995,7 +3020,7 @@ vector<PaperDef> designSkew() {
         double avR[4] = {0, 0, 0, 0}; int nR[4] = {0, 0, 0, 0};
         for (int k = 0; k < NPp; k++) { avR[SK::WGT[k % MB]] += rk[k]; nR[SK::WGT[k % MB]]++; }
         cerr << "SK time: groupSA=" << tGroupSA << " total=" << chrono::duration<double>(chrono::steady_clock::now() - T0c).count() << endl;
-        cerr << "SK design: GS=" << GS << " groupObj=" << tot / G << " SAit=" << it << " deskFlips=" << deskFlips << " deskExpo=" << deskExpo
+        cerr << "SK design: GS=" << GS << " groupObj=" << tot / G << " groupIt=" << itG << " SAit=" << it << " deskFlips=" << deskFlips << " deskExpo=" << deskExpo
              << " desk=" << deskFlips + deskExpo + 3.0 << " unc/target=" << (double)uncTot / P_ << " missing=" << missing << " inf=" << deskInf << " shErr=" << deskShErr
              << " ordc=" << ordc << " avgSupp=" << sS / NPp << " avgRank w3/w2/w1=" << avR[3] / max(1, nR[3]) << "/" << avR[2] / max(1, nR[2]) << "/" << avR[1] / max(1, nR[1])
              << " capByRank=" << rkS << endl;
@@ -3072,8 +3097,17 @@ void planGroup(State& s, u64 T, int b, const PlanOpt& o, vector<pair<int, int>>&
             int t, u;
             afterMoveAt(s, k, np2, p, t, u);
             bool cvp = REINSCOV && (covM >> p & 1);
-            double sc = (colorAt(t, p) != tp ? (cvp ? 0.0 : 1.0) : 0.0) + (u != 255 && colorAt(u, p) == colorAt(t, p) ? (cvp ? REINSU : REINSU2) : 0.0) + i * (cvp ? REINSC : REINS)
-                      + WEXP * (SK::wP[k] * i + sufW[i]);
+            double sc = (colorAt(t, p) != tp ? (cvp ? 0.0 : 1.0) : 0.0) + (u != 255 && colorAt(u, p) == colorAt(t, p) ? (cvp ? REINSU : REINSU2) : 0.0) + i * (cvp ? REINSC : REINS);
+            if (RETMODE == 0) sc += WEXP * (SK::wP[k] * i + sufW[i]);
+            else {
+                // 第24回の厳密解に合わせた数え方: 区間の並び全体の Σ 重さ × 位置の費用 (上 2 枚はどちらも 0.5)
+                double e = 0;
+                for (int j = 0; j <= L; j++) {
+                    int x = (j < i) ? anc[j] : (j == i ? k : anc[j - 1]);
+                    e += SK::wP[x] * (j < 2 ? 0.5 : (double)j);
+                }
+                sc += WEXP * e;
+            }
             if (sc < bsc) { bsc = sc; best = np2; }
         }
         if (best < 0) best = 2 * s.pos[anc.back()] + 1;
@@ -3910,7 +3944,7 @@ int main() {
     LOCAL = (int)envd("AHC_LOCAL", 0);
     SINGLE_ALL = (int)envd("AHC_SALL", 0);
     double TLIM = envd("AHC_TL", 1.75);
-    double PLANTL = envd("AHC_PLANTL", 1.6);  // 07b: 計画をこの時刻 (プログラム開始から) までに終える見込みで候補の数を減らす
+    double PLANTL = envd("AHC_PLANTL", 1.75);  // 07b: 計画をこの時刻 (プログラム開始から) までに終える見込みで候補の数を減らす
     MODE = (int)envd("AHC_MODE", 2);
     GROUPM = (int)envd("AHC_M", 2);
     SZMAX = (int)envd("AHC_SZMAX", 64);
@@ -3977,7 +4011,8 @@ int main() {
     HALF = (int)envd("AHC_HALF", 1);  // -1: 旧マクロ方策, 0: 新方策 (半駐車なし), 1: 半駐車あり
 
     FORM = (int)envd("AHC_FORM", 8);
-    WEXP = envd("AHC_WEXP", 0.05);  // 8: 8 目標 6 枚 (08)、4: 4 目標 3 枚 (07 の形)
+    WEXP = envd("AHC_WEXP", 0.05);
+    RETMODE = (int)envd("AHC_RET", 0);  // 8: 8 目標 6 枚 (08)、4: 4 目標 3 枚 (07 の形)
     for (int p = 0; p < K; p++) SK::wP[p] = 2;
     int n_, k_;
     cin >> n_ >> k_ >> P_ >> R_;
