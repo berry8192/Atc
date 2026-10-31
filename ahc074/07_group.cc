@@ -1858,6 +1858,12 @@ vector<PaperDef> designGroup() {
         for (int w : deep) wr[r++] = w;
         for (int i = 0; i < N; i++) rw[wr[i]] = i;
     }
+    // preW[r] = rank ≤ r の窓集合 (窓の入れ替えで更新)
+    vector<u64> preW(N);
+    {
+        u64 m = 0;
+        for (int r = 0; r < N; r++) { m |= 1ULL << wr[r]; preW[r] = m; }
+    }
     const int NPp = 3 * G;
     vector<int> rk(NPp);
     for (int k = 0; k < NPp; k++) rk[k] = GS + (int)(rg.u32() % (N - GS));
@@ -1954,6 +1960,7 @@ vector<PaperDef> designGroup() {
         for (int k : mem[a]) hasC[a][colAtPark(k)]--;
         for (int k : mem[b2]) hasC[b2][colAtPark(k)]--;
         swap(wr[a], wr[b2]); rw[wa] = b2; rw[wb] = a;
+        for (int r = a; r < b2; r++) preW[r] = (preW[r] & ~(1ULL << wa)) | (1ULL << wb);
         for (int k : mem[a]) hasC[a][colAtPark(k)]++;
         for (int k : mem[b2]) hasC[b2][colAtPark(k)]++;
         missing += (hasC[a][0] == 0) + (hasC[a][1] == 0) + (hasC[b2][0] == 0) + (hasC[b2][1] == 0);
@@ -1987,6 +1994,91 @@ vector<PaperDef> designGroup() {
         sumG -= gsum[ga] + gex[ga]; fullGroup(ga); sumG += gsum[ga] + gex[ga];
         if (gb != ga) { sumG -= gsum[gb] + gex[gb]; fullGroup(gb); sumG += gsum[gb] + gex[gb]; }
     };
+    // グループ g の全窓のセルコストの和をビット演算で (表と同じ値)。z=1 が可能なら常に最適:
+    //   z=1 (Z が使え c3==c4): 未被覆は X, Y が使えない窓だけ → 0.5(!ax) + 0.5(!ay)
+    //   z=0 (Z の駐車窓でない): x は c1==c3 かつ使えるとき 1 (強制なのに c1≠c3 なら不可)、y も同様。x=0 なら t1,t3 で 1、y=0 なら t2,t4 で 1
+    auto bpCost = [&](int g) -> double {
+        u64 a1 = tgt[grp[g][0]], a2 = tgt[grp[g][1]], a3 = tgt[grp[g][2]], a4 = tgt[grp[g][3]];
+        int rX = rk[3 * g], rY = rk[3 * g + 1], rZ = rk[3 * g + 2];
+        u64 SHm = GS > 0 ? preW[GS - 1] : 0;
+        u64 AX = preW[rX], AY = preW[rY], AZ = preW[rZ];
+        u64 FX = (1ULL << wr[rX]) | SHm, FY = (1ULL << wr[rY]) | SHm, FZ = 1ULL << wr[rZ];
+        u64 e34 = ~(a3 ^ a4), e13 = ~(a1 ^ a3), e24 = ~(a2 ^ a4);
+        u64 Z1 = AZ & e34;
+        u64 XG = AX & e13, YG = AY & e24;
+        u64 Z0v = ~FZ & ~(FX & ~e13) & ~(FY & ~e24);
+        u64 n1 = ~Z1;
+        int t2 = __builtin_popcountll(Z1 & ~AX) + __builtin_popcountll(Z1 & ~AY)
+               + 2 * (__builtin_popcountll(n1 & Z0v & ~XG) + __builtin_popcountll(n1 & Z0v & ~YG));
+        u64 inf = n1 & ~Z0v;
+        u64 shBad = SHm & ((Z1 & (~AX | ~AY)) | (n1 & Z0v & (~XG | ~YG)) | inf);
+        double c = 0.5 * t2 + INFC * __builtin_popcountll(inf & ~SHm);
+        // 浅い窓で正の値: 表では INFSH に置き換わる (その窓の通常分を引いて INFSH を足す)
+        if (shBad) {
+            u64 m = shBad;
+            while (m) {
+                int w = __builtin_ctzll(m); m &= m - 1;
+                double v;
+                if (inf >> w & 1) v = 0;  // 浅い窓の不可能は上の INFC 項に入れていない
+                else if (Z1 >> w & 1) v = 0.5 * (int)(!(AX >> w & 1)) + 0.5 * (int)(!(AY >> w & 1));
+                else v = (int)(!(XG >> w & 1)) + (int)(!(YG >> w & 1));
+                c += INFSH - v;
+            }
+        }
+        return c;
+    };
+    // 制約項 (セルを cc ではなくその場で計算する版。目標を入れ替えた直後の評価用)
+    auto extraFresh = [&](int g) -> double {
+        int pX = wr[rk[3 * g]], pY = wr[rk[3 * g + 1]], pZ = wr[rk[3 * g + 2]];
+        auto cellP = [&](int w, int fb) {
+            int r = rw[w];
+            int r0 = rk[3 * g], r1 = rk[3 * g + 1], r2 = rk[3 * g + 2];
+            int av = (r <= r0) | ((r <= r1) << 1) | ((r <= r2) << 2);
+            int fo = (r == r0) | ((r == r1) << 1) | ((r == r2) << 2);
+            int sh = r < GS;
+            if (sh) fo |= 3;
+            return cellC[patAt0(g, w) | (av << 4) | (fo << 7) | (sh << 10) | (fb << 11)];
+        };
+        float best = 1e9;
+        for (int opt = 0; opt < 4; opt++) {
+            int ws[4], fbs[4], nw = 0;
+            auto add = [&](int w, int f) {
+                for (int i = 0; i < nw; i++) if (ws[i] == w) { fbs[i] |= f; return; }
+                ws[nw] = w; fbs[nw] = f; nw++;
+            };
+            if (opt & 1) add(pX, 4); else add(pZ, 1);
+            if (opt & 2) add(pY, 4); else add(pZ, 2);
+            float d = 0;
+            for (int i = 0; i < nw; i++) d += cellP(ws[i], fbs[i]) - cellP(ws[i], 0);
+            best = min(best, d);
+        }
+        return best;
+    };
+    {
+        // 検算: ビット版 = 表の和
+        int bad = 0;
+        for (int g = 0; g < G; g++) if (fabs(bpCost(g) - gsum[g]) > 1e-3 || fabs(extraFresh(g) - gex[g]) > 1e-3) bad++;
+        if (bad) cerr << "G7 bpCost mismatch groups=" << bad << endl;
+    }
+    // 目標の入れ替えの差分 (状態は変えない)
+    auto deltaSwapT = [&](int ga, int ra, int gb, int rb) -> double {
+        int ks[6], nk = 0;
+        for (int i = 0; i < 3; i++) { ks[nk++] = 3 * ga + i; if (gb != ga) ks[nk++] = 3 * gb + i; }
+        // 色の欠け: 影響する rank の hasC を一時的に書き換えて数える
+        int rs[6], nr = 0;
+        for (int i = 0; i < nk; i++) { int r = rk[ks[i]]; bool f = false; for (int j = 0; j < nr; j++) if (rs[j] == r) f = true; if (!f) rs[nr++] = r; }
+        int m0 = 0; for (int j = 0; j < nr; j++) m0 += (hasC[rs[j]][0] == 0) + (hasC[rs[j]][1] == 0);
+        for (int i = 0; i < nk; i++) hasC[rk[ks[i]]][colAtPark(ks[i])]--;
+        swap(grp[ga][ra], grp[gb][rb]);
+        for (int i = 0; i < nk; i++) hasC[rk[ks[i]]][colAtPark(ks[i])]++;
+        int m1 = 0; for (int j = 0; j < nr; j++) m1 += (hasC[rs[j]][0] == 0) + (hasC[rs[j]][1] == 0);
+        double d = bpCost(ga) + extraFresh(ga) - gsum[ga] - gex[ga];
+        if (gb != ga) d += bpCost(gb) + extraFresh(gb) - gsum[gb] - gex[gb];
+        for (int i = 0; i < nk; i++) hasC[rk[ks[i]]][colAtPark(ks[i])]--;
+        swap(grp[ga][ra], grp[gb][rb]);
+        for (int i = 0; i < nk; i++) hasC[rk[ks[i]]][colAtPark(ks[i])]++;
+        return d + WMISS * (m1 - m0);
+    };
     // 紙 k を rank nr へ動かしたときのグループ g の (セル + 制約) の変化量。状態は変えない (一時的に書き換えて戻す)
     static float ccBuf[64];
     auto deltaGroup = [&](int k, int nr) -> double {
@@ -2011,9 +2103,14 @@ vector<PaperDef> designGroup() {
     // AtCoder はローカルより約 15% 遅いので、開始から 1.15s で止め、注文の処理 (~0.25s) を含めて全体 1.5s 以内に収める
     double SATL = envd("AHC_PSTOP", 1.15);
     long long it = 0;
-    for (; it < IT2; it++) {
+    // 第 3 段 (IT3 > 0): 低温で目標の入れ替え (切り詰めを見た組分けの微調整) と駐車を混ぜる
+    long long IT3 = (long long)envd("AHC_P3IT", 0);
+    double T30 = envd("AHC_P3T0", 0.3), T31 = envd("AHC_P3T1", 0.02);
+    int PSW2 = PSW, TSW2 = TSW, PSW3 = (int)envd("AHC_P3PSW", 8), TSW3 = (int)envd("AHC_P3TSW", 8);
+    for (; it < IT2 + IT3; it++) {
         if ((it & 1023) == 0) {
-            temp = T0 * pow(T1 / T0, (double)it / IT2);
+            if (it < IT2) { temp = T0 * pow(T1 / T0, (double)it / IT2); PSW = PSW2; TSW = TSW2; }
+            else { temp = T30 * pow(T31 / T30, (double)(it - IT2) / IT3); PSW = PSW3; TSW = TSW3; }
             if (chrono::duration<double>(chrono::steady_clock::now() - PROG_T0).count() > SATL) break;
         }
         unsigned rr = rg.u32() & 31;
@@ -2028,9 +2125,14 @@ vector<PaperDef> designGroup() {
         } else if ((int)rr < PSW + TSW) {
             int ga = rg.u32() % G, gb = rg.u32() % G, ra = rg.u32() % 4, rb = rg.u32() % 4;
             if (ga == gb && ra == rb) continue;
-            swapTargets(ga, ra, gb, rb);
-            double nv = objv();
-            if (nv <= thr) curv = nv; else swapTargets(ga, ra, gb, rb);
+            if (EVAL1) {
+                double nv = curv + deltaSwapT(ga, ra, gb, rb);
+                if (nv <= thr) { swapTargets(ga, ra, gb, rb); curv = objv(); }
+            } else {
+                swapTargets(ga, ra, gb, rb);
+                double nv = objv();
+                if (nv <= thr) curv = nv; else swapTargets(ga, ra, gb, rb);
+            }
         } else if (rr & 1) {
             int k = rg.u32() % NPp, r0 = rk[k];
             int nr = (rg.u32() & 1) ? GS + (int)(rg.u32() % DEEPN) : r0 + (int)(rg.u32() % 7) - 3;
