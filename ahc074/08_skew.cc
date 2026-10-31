@@ -11,6 +11,9 @@
 //  - v4: 焼きなましの 1 反復を速くした (駐車: rank ごとの差分 Ar/Br を持ち、間の rank の和で評価。組分け: 目標のビット列を直接持つ)。
 //    窓の入れ替えを 12/32 に。最後に単独紙 F の目標どうしを入れ替えて覆えない窓の色をそろえる (N5n)。計画の締め切り 1.65s
 //    v3 と同じ処理: AHC_SKFAST=0 AHC_N5N=0 AHC_PLANTL=1.75
+//  - v5: 駐車の焼きなましに「隣り合う2区間を窓と紙ごと入れ替える」手 (AHC_IVS=4/32)、組分けの焼きなましに
+//    「部品 (3〜4目標の組) を2ブロックの間で役ごと入れ替える」手 (AHC_GPS=4/32, AHC_GPMASK=496)。ランダム枝探索 第35・36回
+//    v4 と同じ処理: AHC_IVS=0 AHC_GPS=0
 // 07b_group_plan: 07_group (v5) の注文ごとの計画 (solveGroup) に「近道の候補」を足したもの。設計は 07 と同一。
 //  - 注文ごとに複数の計画 (候補) を状態のコピーの上で最後まで模擬し、表示が目標と一致し・見えない紙を動かさず・
 //    帳簿 (区間にいる紙は rank 順、塗り済みの紙は自分の区間より上) が整っているものの中から
@@ -2613,6 +2616,7 @@ vector<PaperDef> designSkew() {
     vector<int> gcI(G);
     for (int g = 0; g < G; g++) gcI[g] = gcostI(bmk[g]);
     long long itG = 0;
+    const int GPS = (int)envd("AHC_GPS", 4), GPSN = (int)envd("AHC_GPSN", 6); long long gpsTry = 0, gpsAcc = 0;
     for (long long it = 0; DTIME || it < IT1; it++) {
         if ((it & 255) == 0) {
             double prog;
@@ -2637,6 +2641,24 @@ vector<PaperDef> designSkew() {
             if (nt <= tot || exp((tot - nt) / Tt) > rg.d01()) { tot = nt; for (int x = 0; x < G; x++) gc[x] = ng[x]; } else SH = old;
             continue;
         }
+        if (GFAST && GPS && (int)(rg.u32() & 31) < GPS) {
+            // 第36回: 2 ブロックの間で、役の組 (部品) をまとめて入れ替える
+            // 部品の一覧 (AHC_GPMASK のビットで選ぶ。既定 = 最初の 6 つ)
+            static const int PSET[10][4] = {{3, 4, -1, -1}, {5, 6, -1, -1}, {1, 4, -1, -1}, {2, 6, -1, -1}, {0, 3, 5, -1}, {1, 3, 4, -1},
+                                            {2, 5, 6, -1}, {0, 1, 3, 4}, {0, 2, 5, 6}, {0, 3, -1, -1}};
+            static int psel[10], npsel = -1;
+            if (npsel < 0) { npsel = 0; int mk = (int)envd("AHC_GPMASK", 496); for (int i = 0; i < 10; i++) if (mk >> i & 1) psel[npsel++] = i; }
+            int a = (int)(((u64)rg.u32() * (unsigned)G) >> 32), b2 = (int)(((u64)rg.u32() * (unsigned)G) >> 32);
+            if (a == b2) continue;
+            const int* ps = PSET[psel[(((u64)rg.u32() * (unsigned)npsel) >> 32)]];
+            for (int i = 0; i < 4 && ps[i] >= 0; i++) swap(bmk[a][ps[i]], bmk[b2][ps[i]]);
+            int na = gcostI(bmk[a]), nb = gcostI(bmk[b2]);
+            int d = na + nb - gcI[a] - gcI[b2];
+            gpsTry++;
+            if (d <= 0 || 0.5 * d < Tt * logU[rg.u32() & 4095]) { gcI[a] = na; gcI[b2] = nb; for (int i = 0; i < 4 && ps[i] >= 0; i++) swap(grp[a][ps[i]], grp[b2][ps[i]]); gpsAcc++; }
+            else for (int i = 0; i < 4 && ps[i] >= 0; i++) swap(bmk[a][ps[i]], bmk[b2][ps[i]]);
+            continue;
+        }
         if (GFAST) {
             // 速い版: ブロックの目標のビット列を直接持ち (間接参照なし)、費用は 0.5 単位の整数で数える
             int a = (int)(((u64)rg.u32() * (unsigned)G) >> 32), b2 = (int)(((u64)rg.u32() * (unsigned)G) >> 32);
@@ -2658,6 +2680,7 @@ vector<PaperDef> designSkew() {
         if (d <= 0 || d < Tt * logU[rg.u32() & 4095]) { gc[a] = na; if (a != b2) gc[b2] = nb; tot += d; }
         else swap(grp[a][r], grp[b2][q]);
     }
+    if (getenv("AHC_SKSTAT")) cerr << "SK group it=" << itG << " gps " << gpsAcc << "/" << gpsTry << " cost=" << [&]{ double t2 = 0; for (int g = 0; g < G; g++) t2 += gcost(grp[g]); return t2; }() << endl;
     if (GFAST) { tot = 0; for (int g = 0; g < G; g++) { gc[g] = gcost(grp[g]); tot += gc[g]; if (fabs(gc[g] - 0.5 * gcI[g]) > 1e-9) cerr << "SK gcostI mismatch" << endl; } }
     // 修復: 浅い窓で表示できないブロックを、目標の入れ替え 1 回で直す。だめなら浅い窓を深い側へ移す
     {
@@ -2914,6 +2937,51 @@ vector<PaperDef> designSkew() {
             for (int w : {wa, wb}) { float v = cellVal(g, w); sumC += v - cc[g][w]; cc[g][w] = v; }
         }
     };
+    // 第35回: 隣り合う 2 区間 (rank a, a+1) を窓と紙ごと入れ替える手。変わるのは
+    //   窓 wa (a → a+1): rank a+1 の紙 (B) が「使える → 使えない」/ 窓 wb (a+1 → a): rank a の紙 (A) が「使えない → 使える」
+    auto ivsSums = [&](int a, int g, int& sA, int& sB) {
+        sA = 0; sB = 0;
+        for (int k : mem[a]) if (k / MB == g) sA += SK::pw3[k % MB];
+        for (int k : mem[a + 1]) if (k / MB == g) sB += SK::pw3[k % MB];
+    };
+    auto deltaIvs = [&](int a) -> double {
+        int wa = wr[a], wb = wr[a + 1];
+        uint32_t m = blkM[a] | blkM[a + 1];
+        int di = 0;
+        while (m) {
+            int g = __builtin_ctz(m); m &= m - 1;
+            int sA, sB; ivsSums(a, g, sA, sB);
+            if (sB) di += SK::tblI[patC[g][wa] * P3 + stR[g][a] - sB] - ccI[g][wa];
+            if (sA) di += SK::tblI[patC[g][wb] * P3 + stR[g][a + 1] + sA] - ccI[g][wb];
+        }
+        return UNI * di;
+    };
+    auto applyIvs = [&](int a) {
+        int b = a + 1;
+        uint32_t m = blkM[a] | blkM[b];
+        while (m) {
+            int g = __builtin_ctz(m); m &= m - 1;
+            int sA, sB; ivsSums(a, g, sA, sB);
+            int16_t oa = stR[g][a], ob = stR[g][b];
+            stR[g][a] = (int16_t)(ob + sA); stR[g][b] = (int16_t)(oa - sB);
+        }
+        int wa = wr[a], wb = wr[b];
+        swap(wr[a], wr[b]); rw[wa] = b; rw[wb] = a;
+        for (int k : mem[a]) rk[k] = b;
+        for (int k : mem[b]) rk[k] = a;
+        swap(mem[a], mem[b]);
+        for (int i = 0; i < 4; i++) swap(cntW[a][i], cntW[b][i]);
+        for (int i = 0; i < 2; i++) swap(hasC[a][i], hasC[b][i]);
+        for (int g = 0; g < 32; g++) swap(cntRB[a][g], cntRB[b][g]);
+        swap(blkM[a], blkM[b]);
+        // 紙を持たないブロックは rank a と b の状態が同じなので、Ar/Br を入れ替えるだけ (セルは窓についていくので不変)
+        uint32_t mm = blkM[a] | blkM[b];
+        for (int g = 0; g < G; g++) {
+            if (mm >> g & 1) { fixRank(g, a); fixRank(g, b); continue; }
+            for (int x = 0; x < MB; x++) { swap(Ar[g][x][a], Ar[g][x][b]); swap(Br[g][x][a], Br[g][x][b]); }
+        }
+    };
+    long long ivsTry = 0, ivsAcc = 0;
     // 目標の入れ替えの差分 (状態は変えない): 2 ブロックの全窓のセルと、色の元の目標が変わる紙の駐車色
     auto deltaSwapT = [&](int ga, int ra, int gb, int rb) -> double {
         swap(grp[ga][ra], grp[gb][rb]); refreshColK(ga); refreshColK(gb);
@@ -2967,7 +3035,8 @@ vector<PaperDef> designSkew() {
     long long it = 0;
     static long long acS[4][2];
     const int SKBENCH = (int)envd("AHC_SKBENCH", 0);
-    const int FARW = (int)envd("AHC_FARW", 1);  // 窓の入れ替えのうち遠い rank どうしの割合 (/4)
+    const int FARW = (int)envd("AHC_FARW", 1);
+    const int IVS = (int)envd("AHC_IVS", 4);  // v5: 隣り合う2区間を窓と紙ごと入れ替える手の割合 (/32)
     const double tP0 = since0(), tP1 = max(tP0 + 0.02, DEND);
     for (; DTIME || it < IT2; it++) {
         if ((it & 1023) == 0) {
@@ -2985,6 +3054,13 @@ vector<PaperDef> designSkew() {
         unsigned rr = rg.u32() & 31;
         double thr = SKFAST ? curv - temp * logT4[rg.u32() & 4095] : curv - temp * logT[rg.u32() & 65535];
         if (SKBENCH) thr = -1e18;
+        if (IVS && SKFAST && (int)(rg.u32() & 31) < IVS) {
+            int a = GS + RNGR(DEEPN - 1);
+            double nv = curv + deltaIvs(a);
+            ivsTry++;
+            if (nv <= thr) { applyIvs(a); curv = objv(); ivsAcc++; }
+            continue;
+        }
         if ((int)rr >= 32 - TSW) {
             int i1 = rg.u32() % P_, j1 = rg.u32() % P_;
             if (i1 == j1) continue;
@@ -3064,6 +3140,7 @@ vector<PaperDef> designSkew() {
         for (int r = 0; r < N; r++) { uint32_t m = 0; for (int k = 0; k < NPp; k++) if (rk[k] == r) m |= 1u << (k / MB); if (m != blkM[r]) bad++; }
         cerr << "SK fast check bad=" << bad << endl;
     }
+    if (getenv("AHC_SKSTAT")) cerr << "SK ivs " << ivsAcc << "/" << ivsTry << " parkIt=" << it << endl;
     if (getenv("AHC_SKSTAT")) cerr << "SK accept: win " << acS[0][1] << "/" << acS[0][0] << " move " << acS[1][1] << "/" << acS[1][0] << " (avg span " << (double)acS[3][0] / max(1LL, acS[1][0]) << ") swap " << acS[2][1] << "/" << acS[2][0] << endl;
     // 修復: 不可能なセル・rank の重なり・色の欠けが残るなら、紙の rank 変更 / rank 交換 / 目標の入れ替えで直す
     auto badBlock = [&](int g) { double s = 0; for (int w = 0; w < N; w++) s += cc[g][w]; return s >= INFC * 0.5 || ordB(g) > 0; };
