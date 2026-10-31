@@ -25,6 +25,21 @@ OPS = [
 ]
 
 
+# ツリーの外の「問題文の事実」。ノードと混ぜて引く（同じ枠組みの中を回り続けないため）
+FACTS = [
+    ("F1", "fact", "各バーコードの黒はちょうど32個（白黒同数）。補色も重み32"),
+    ("F2", "fact", "次の注文は直前と必ず違う（255 種から一様）"),
+    ("F3", "fact", "1注文の操作は 2K=384 回まで（ほぼ無制限）"),
+    ("F4", "fact", "全て穴の紙も使える（見えないので動かせない紙）"),
+    ("F5", "fact", "初期の重ね順は 0..K-1 だが、紙の番号に何を割り当てるかは自由"),
+    ("F6", "fact", "動かせるのはどこかの窓で一番上に見えている紙だけ。差し込む深さは自由"),
+    ("F7", "fact", "表示を判定するのは注文の最後だけ。途中はどんな表示でもよい"),
+    ("F8", "fact", "K=3N, P=4N, R=4P（定数は全ケース固定、ランダムなのは目標集合と注文列だけ）"),
+    ("F9", "fact", "誤り1回は 2K=384 手分。1注文の平均手数の約30倍"),
+]
+FACT_RATE = 0.25
+
+
 def load_nodes():
     nodes = []
     in_tree = False
@@ -47,7 +62,7 @@ def main():
     args = ap.parse_args()
     rng = random.Random(args.seed)
     nodes = load_nodes()
-    node = rng.choice(nodes)
+    node = rng.choice(FACTS) if rng.random() < FACT_RATE else rng.choice(nodes)
     op = rng.choice(OPS)
     lines = [f"ノード: {node[0]} [{node[1]}] {node[2]}", f"操作: {op[0]} — {op[1]}"]
     if op[0] == "組み合わせる":

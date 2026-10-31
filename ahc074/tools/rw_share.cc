@@ -1,0 +1,3114 @@
+// rw_share.cc — ランダム枝探索 第10回: 09_probe.cc の写し + 設計の書き出し（AHC_DUMP=1）。既定の出力は 09_probe と同一
+// 06_range_paint: 03_paint_search v3 の方策を「範囲塗りの計画」(solvePlan, AHC_PLAN=1 既定) に置き換えたもの。
+//  - Phase A: 主ステンシル M を塗る前に、他のステンシルを「ランク θ の区間の直上」へ差し込む (範囲塗り)。
+//    M が後で上に来るので supp(M) の窓は不一致でよい → 駐車窓が M に覆われるステンシルも使え、駐車窓で一致しなくてよい。
+//  - 範囲塗りの θ は窓ごとの「入る θ の上限」でバケットに分けて深い側から走査 (区間の DP)。不一致の純単セル窓は
+//    正しい色の単セルを差し込み位置の上へ浮かせて守る (−MISW)。正味 = 値 − 露出 − 1 − REM > L2TH を貪欲 (+1 手先読み LA)。
+//  - 塗り済みの紙は M に覆われない窓で誤るときだけ外す (LAZY)。外すときは区間へ戻すか範囲塗りの位置へ移す (REPOS)。
+//  - 設計の焼きなまし: 8M 反復 (xorshift)、浅い窓 (ランク < 30) の被覆を 1.5 倍に数える (WA)。
+//  詳細と結果は notes_06.md。以下は 03 の説明 (MODE=0/1 と旧 MODE=2 方策 solveAnchor は AHC_PLAN=0 で残っている)。
+// 03_paint_search: 塗りモデル (多セル紙を一番上へ移して一度に塗る)
+// AHC_MODE で方式を切り替える (既定 2)。AHC_LOCAL=1 で tester なしの自己シミュレーション (入力ファイルを stdin)。
+//  MODE=0: 単セル 128 枚 + 小ステンシル 64 枚 (サイズ AHC_SZ) + 注文ごとのビームサーチ。
+//          → ステンシルは一度使うと埋もれて二度と見えなくなり、32.0 手から改善しない (失敗例として残す)
+//  MODE=1: 単セル 128 枚 + 「目標ペアの一致集合」ステンシル 64 枚 + マクロ方策 (外す→露出して塗る→単セル反転)。
+//          AHC_D>0 で駐車窓 (深い窓) に置き支持を接頭辞に制限、AHC_HALF=1 で単セルの間に半駐車。24.1 手
+//  MODE=2 (既定): アンカー区間方式。窓を深さ順に並べ、各窓の紙 (単セル / その窓に駐車するステンシル) を
+//          重ね順の連続区間に置く。目標を 128 ペアに分け、各ペアの一致集合 ∩ {浅い窓} をステンシルにして
+//          駐車窓の区間に置く → 駐車窓以外では必ず隠れる。ステンシルが両色をまかなう窓は単セルを省き 192 枚に収める。
+//          設計 (ペア・窓順・駐車窓・可変容量) は差分評価の焼きなまし (反復回数固定 AHC_SAIT=4M で決定的)。
+//          注文ごとに: 誤り窓を出している塗り済みステンシルを区間へ戻す → 目標のステンシルを駐車窓で露出して一番上へ →
+//          (L2) 他のステンシルを「ランク θ 以上の区間の直上」へ差し込み、見える窓が目標と一致するものを第2層として使う →
+//          残りの誤り窓をアンカー反転。E=0 は各窓が両色のアンカーを持つことで保証。
+#pragma GCC target("popcnt")
+#include <bits/stdc++.h>
+using namespace std;
+typedef unsigned long long u64;
+
+static const int N = 64, K = 192;
+int P_, R_;
+vector<u64> tgt;
+
+static double envd(const char* name, double def) {
+    const char* s = getenv(name);
+    return s ? atof(s) : def;
+}
+
+// ---- 設定 ----
+int NS;          // ステンシル枚数
+int SSZ;         // ステンシルサイズ
+int INIT;        // 0: ステンシルを上, 1: 下, 2: 単セルの間 (W_j の下, B_j の上)
+int BEAMW;       // ビーム幅
+double LAMBDA;   // ビーム中のペナルティ係数 (ステンシルが最上位の窓数)
+double MU;       // 解選択時のペナルティ係数 (見えているステンシル数)
+double MUW;      // 解選択時のペナルティ係数 (ステンシルが最上位の窓数)
+int SLACK;       // 最短解から何手先まで探すか
+int CBLK;        // ブロック窓のコスト
+double BETA;     // 設計: 窓使用回数のペナルティ
+int LOCAL;
+int SINGLE_ALL;  // 単セル候補を全窓で出すか
+int MODE;        // 0: ビームサーチ (小ステンシル), 1: マクロ方策 (目標グループの一致集合ステンシル)
+int GROUPM;      // MODE=1: 1 枚のステンシルが担当する目標数
+int SZMAX;       // MODE=1: ステンシルサイズの上限
+double REM;      // MODE=1: 使用判定での「後で外す」コスト
+double NETTH;    // MODE=1: 使用判定のしきい値
+
+// ---- 紙 ----
+u64 supp[K], colr[K];
+bool isS[K];  // 単セルか
+int partner_[K];
+vector<uint8_t> column_[N];
+u64 Z0[N][256], Z1[N][256];
+
+static inline int colorAt(int k, int j) { return (int)((colr[k] >> j) & 1ULL); }
+
+struct State {
+    uint8_t ord[K], pos[K];
+    uint8_t c0[N], c1[N], c2[N];
+    uint8_t cost[N];
+    u64 disp;
+    int h;
+    int pen;  // ステンシルが最上位の窓数
+    u64 hash;
+};
+
+static inline int costOf(int t, int u, int j, int tj) {
+    if (colorAt(t, j) == tj) return 0;
+    if (u != 255 && colorAt(u, j) == tj) return 1;
+    return CBLK;
+}
+
+void calcWindow(State& s, int j, int tj) {
+    int b0 = 255, b1 = 255, b2 = 255, p0 = 999, p1 = 999, p2 = 999;
+    for (uint8_t x : column_[j]) {
+        int p = s.pos[x];
+        if (p < p0) { b2 = b1; p2 = p1; b1 = b0; p1 = p0; b0 = x; p0 = p; }
+        else if (p < p1) { b2 = b1; p2 = p1; b1 = x; p1 = p; }
+        else if (p < p2) { b2 = x; p2 = p; }
+    }
+    s.c0[j] = b0; s.c1[j] = b1; s.c2[j] = b2;
+    int dc = colorAt(b0, j);
+    s.disp = (s.disp & ~(1ULL << j)) | ((u64)dc << j);
+    s.cost[j] = costOf(b0, b1, j, tj);
+}
+
+void fullCalc(State& s, u64 T) {
+    s.disp = 0; s.h = 0; s.pen = 0; s.hash = 0;
+    for (int j = 0; j < N; j++) {
+        calcWindow(s, j, (T >> j) & 1);
+        s.h += s.cost[j];
+        s.pen += !isS[s.c0[j]];
+        s.hash ^= Z0[j][s.c0[j]] ^ Z1[j][s.c1[j]];
+    }
+}
+
+// k を np2 (親の番号付けで 2倍した位置。x は 2pos[x] < np2 なら上) へ。d を返す
+int applyMove(State& s, int k, int np2, u64 T) {
+    int d = (np2 + 1) / 2 - (2 * s.pos[k] < np2 ? 1 : 0);
+    int pk = s.pos[k];
+    if (d > pk) {
+        memmove(s.ord + pk, s.ord + pk + 1, d - pk);
+    } else if (d < pk) {
+        memmove(s.ord + d + 1, s.ord + d, pk - d);
+    }
+    s.ord[d] = k;
+    int lo = min(d, pk), hi = max(d, pk);
+    for (int i = lo; i <= hi; i++) s.pos[s.ord[i]] = i;
+    u64 m = supp[k];
+    while (m) {
+        int j = __builtin_ctzll(m); m &= m - 1;
+        s.h -= s.cost[j];
+        s.pen -= !isS[s.c0[j]];
+        s.hash ^= Z0[j][s.c0[j]] ^ Z1[j][s.c1[j]];
+        calcWindow(s, j, (T >> j) & 1);
+        s.h += s.cost[j];
+        s.pen += !isS[s.c0[j]];
+        s.hash ^= Z0[j][s.c0[j]] ^ Z1[j][s.c1[j]];
+    }
+    return d;
+}
+
+struct Cand {
+    float score;
+    int parent;
+    uint8_t k;
+    int16_t np2;
+    int h, pen;
+    u64 hash;
+};
+
+// 候補評価
+static inline void evalMove(const State& s, int k, int np2, u64 T, int& dh, int& dpen, u64& dhash) {
+    dh = 0; dpen = 0; dhash = 0;
+    u64 m = supp[k];
+    while (m) {
+        int j = __builtin_ctzll(m); m &= m - 1;
+        int a0, a1;
+        if (s.c0[j] == k) { a0 = s.c1[j]; a1 = s.c2[j]; }
+        else if (s.c1[j] == k) { a0 = s.c0[j]; a1 = s.c2[j]; }
+        else { a0 = s.c0[j]; a1 = s.c1[j]; }
+        int t, u;
+        if (a0 != 255 && 2 * s.pos[a0] < np2) { t = a0; u = (a1 != 255 && 2 * s.pos[a1] < np2) ? a1 : k; }
+        else { t = k; u = a0; }
+        int tj = (T >> j) & 1;
+        dh += costOf(t, u, j, tj) - s.cost[j];
+        dpen += (int)!isS[t] - (int)!isS[s.c0[j]];
+        dhash ^= Z0[j][s.c0[j]] ^ Z0[j][t] ^ Z1[j][s.c1[j]] ^ Z1[j][u];
+    }
+}
+
+// 状態 s から生成する候補手 (k, np2) を列挙
+void genMoves(const State& s, vector<pair<int, int>>& out) {
+    out.clear();
+    static bool seen[K];
+    static int stamp[2 * K + 2];
+    static int stampId = 0;
+    memset(seen, 0, sizeof(seen));
+    for (int j = 0; j < N; j++) {
+        int k = s.c0[j];
+        if (seen[k]) continue;
+        seen[k] = true;
+        if (isS[k]) {
+            if (SINGLE_ALL || s.cost[j] > 0 || !isS[s.c1[j]]) {
+                out.push_back({k, 2 * s.pos[partner_[k]] + 1});
+            }
+            continue;
+        }
+        // ステンシル
+        stampId++;
+        int pk = s.pos[k];
+        u64 m = supp[k];
+        while (m) {
+            int jj = __builtin_ctzll(m); m &= m - 1;
+            if (s.c0[jj] == k) {
+                // 下げる: c1, c2 の直下
+                int q1 = s.c1[jj], q2 = s.c2[jj];
+                if (q1 != 255) { int np = 2 * s.pos[q1] + 1; if (stamp[np] != stampId) { stamp[np] = stampId; out.push_back({k, np}); } }
+                if (q2 != 255) { int np = 2 * s.pos[q2] + 1; if (stamp[np] != stampId) { stamp[np] = stampId; out.push_back({k, np}); } }
+            } else {
+                // 上げる: その窓の最上位の直上
+                int t = s.c0[jj];
+                int np = 2 * s.pos[t] - 1;
+                if (stamp[np + 1] != stampId) { stamp[np + 1] = stampId; out.push_back({k, np}); }
+            }
+        }
+        if (pk != K - 1) {
+            int np = 2 * (K - 1) + 1;
+            if (stamp[np] != stampId) { stamp[np] = stampId; out.push_back({k, np}); }
+        }
+    }
+}
+
+int visibleStencils(const State& s) {
+    static bool seen[K];
+    memset(seen, 0, sizeof(seen));
+    int c = 0;
+    for (int j = 0; j < N; j++) {
+        int k = s.c0[j];
+        if (!seen[k]) { seen[k] = true; if (!isS[k]) c++; }
+    }
+    return c;
+}
+
+// 貪欲補完 (必ず完成する)
+void greedyComplete(State& s, u64 T, vector<pair<int, int>>& ops) {
+    while (true) {
+        u64 bad = s.disp ^ T;
+        if (!bad) break;
+        int j = __builtin_ctzll(bad);
+        int k = s.c0[j];
+        int np2;
+        if (isS[k]) np2 = 2 * s.pos[partner_[k]] + 1;
+        else np2 = 2 * (K - 1) + 1;
+        int d = applyMove(s, k, np2, T);
+        ops.push_back({k, d});
+    }
+}
+
+double finalPen(const State& s) {
+    return MU * visibleStencils(s) + MUW * s.pen;
+}
+
+mt19937_64 rng(12345);
+State cur;
+
+// 統計
+long long statStencilMoves = 0, statFallback = 0, statSearchOps = 0;
+long long statVisSum = 0, statPenSum = 0, statMaxOps = 0;
+
+vector<pair<int, int>> solve(u64 T, int W) {
+    // ビームサーチ
+    vector<State> beam(1, cur), nbeam;
+    beam[0].h = 0;
+    fullCalc(beam[0], T);
+    struct Rec { int parent; uint8_t k; int16_t np2; int d; };
+    vector<vector<Rec>> hist;
+    vector<pair<int, int>> moves;
+    vector<Cand> cands;
+    double bestVal = 1e18;
+    int bestLevel = -1, bestIdx = -1;
+    State bestState;
+    if (beam[0].h == 0) {
+        bestVal = finalPen(beam[0]);
+        bestLevel = 0; bestIdx = 0; bestState = beam[0];
+    }
+    const int MAXD = 120;
+    unordered_set<u64> used;
+    for (int level = 1; level <= MAXD; level++) {
+        if (bestLevel >= 0 && level > bestLevel + SLACK) break;
+        cands.clear();
+        for (int bi = 0; bi < (int)beam.size(); bi++) {
+            const State& s = beam[bi];
+            genMoves(s, moves);
+            for (auto [k, np2] : moves) {
+                int dh, dp; u64 dhs;
+                evalMove(s, k, np2, T, dh, dp, dhs);
+                Cand c;
+                c.h = s.h + dh;
+                c.pen = s.pen + dp;
+                c.score = (float)(c.h + LAMBDA * c.pen + (rng() & 1023) * 1e-5);
+                c.parent = bi; c.k = k; c.np2 = np2; c.hash = s.hash ^ dhs;
+                cands.push_back(c);
+            }
+        }
+        if (cands.empty()) break;
+        int keep = min((int)cands.size(), W * 4);
+        nth_element(cands.begin(), cands.begin() + keep - 1, cands.end(), [](const Cand& a, const Cand& b) { return a.score < b.score; });
+        sort(cands.begin(), cands.begin() + keep, [](const Cand& a, const Cand& b) { return a.score < b.score; });
+        used.clear();
+        nbeam.clear();
+        vector<Rec> rec;
+        for (int i = 0; i < keep && (int)nbeam.size() < W; i++) {
+            if (!used.insert(cands[i].hash).second) continue;
+            State ns = beam[cands[i].parent];
+            int d = applyMove(ns, cands[i].k, cands[i].np2, T);
+            rec.push_back({cands[i].parent, cands[i].k, cands[i].np2, d});
+            nbeam.push_back(ns);
+            if (ns.h == 0) {
+                double v = level + finalPen(ns);
+                if (v < bestVal) { bestVal = v; bestLevel = level; bestIdx = (int)nbeam.size() - 1; bestState = ns; }
+            }
+        }
+        hist.push_back(rec);
+        swap(beam, nbeam);
+        if (bestLevel == level) {
+            // 記録した解の状態を保持しておく
+        }
+    }
+    vector<pair<int, int>> ops;
+    if (bestLevel < 0) {
+        // 失敗: 最良状態から貪欲補完
+        statFallback++;
+        // beam[0] は最終レベルの最良
+        int idx = 0;
+        int L = (int)hist.size();
+        vector<pair<int, int>> path;
+        for (int lv = L - 1; lv >= 0; lv--) {
+            path.push_back({hist[lv][idx].k, hist[lv][idx].d});
+            idx = hist[lv][idx].parent;
+        }
+        reverse(path.begin(), path.end());
+        State s = beam[0];
+        ops = path;
+        greedyComplete(s, T, ops);
+        cur = s;
+        return ops;
+    }
+    if (bestLevel == 0) { cur = bestState; return ops; }
+    // 経路復元: bestLevel のレベルの bestIdx から
+    int idx = bestIdx;
+    vector<pair<int, int>> path;
+    for (int lv = bestLevel - 1; lv >= 0; lv--) {
+        path.push_back({hist[lv][idx].k, hist[lv][idx].d});
+        idx = hist[lv][idx].parent;
+    }
+    reverse(path.begin(), path.end());
+    ops = path;
+    cur = bestState;
+    return ops;
+}
+
+
+// ---- MODE=1: マクロ方策 ----
+vector<vector<int>> matchList;  // 目標ごとに完全一致するステンシル (物理番号)
+long long statUses = 0, statExpose = 0, statRemove = 0, statGain = 0;
+int PARK;  // MODE=1: 外すとき 0=一番下 / 1=支持窓のうち最も深い単セルの直下 (駐車)
+int singleOf[N][2];
+const int BOTTOM2 = 2 * (K - 1) + 1;
+
+int BPARK;  // MODE=1: 露出時の邪魔なステンシルも駐車するか
+static inline int parkNp2(const State& s, int k) {
+    int dp = -1;
+    u64 m = supp[k];
+    while (m) {
+        int j = __builtin_ctzll(m); m &= m - 1;
+        dp = max(dp, max((int)s.pos[singleOf[j][0]], (int)s.pos[singleOf[j][1]]));
+    }
+    return dp > s.pos[k] ? 2 * dp + 1 : BOTTOM2;
+}
+
+vector<pair<int, int>> solveMacro(u64 T, int b) {
+    State s = cur;
+    fullCalc(s, T);
+    vector<pair<int, int>> ops;
+    auto mv = [&](int k, int np2) { int d = applyMove(s, k, np2, T); ops.push_back({k, d}); };
+    // 1. 見えているステンシルのうち誤り窓で最上位のものを一番下へ
+    while (true) {
+        u64 bad = s.disp ^ T;
+        int found = -1;
+        while (bad) {
+            int j = __builtin_ctzll(bad); bad &= bad - 1;
+            if (!isS[s.c0[j]]) { found = s.c0[j]; break; }
+        }
+        if (found < 0) break;
+        mv(found, PARK ? parkNp2(s, found) : BOTTOM2);
+        statRemove++;
+    }
+    // 2. 一致ステンシルを露出して一番上へ
+    const vector<int>& cand = matchList[b];
+    while (true) {
+        double bestNet = NETTH;
+        int bk = -1, bj = -1;
+        for (int k : cand) {
+            u64 Tk = 0;
+            u64 m = supp[k];
+            while (m) { int j = __builtin_ctzll(m); m &= m - 1; if (s.c0[j] == k) Tk |= 1ULL << j; }
+            if (Tk == supp[k]) continue;
+            int gain = __builtin_popcountll((s.disp ^ T) & supp[k]);
+            int e = 1000, ej = -1;
+            if (Tk) e = 0;
+            else {
+                m = supp[k];
+                int pk = s.pos[k];
+                while (m) {
+                    int j = __builtin_ctzll(m); m &= m - 1;
+                    if (!isS[s.c0[j]]) continue;  // 最上位が他のステンシルの窓は使わない
+                    int c = 0;
+                    for (uint8_t x : column_[j]) c += s.pos[x] < pk;
+                    if (c < e || (c == e && ((s.disp ^ T) >> j & 1))) { e = c; ej = j; }
+                }
+            }
+            double net = gain - e - 1 - REM;
+            if (net > bestNet) { bestNet = net; bk = k; bj = ej; }
+        }
+        if (bk < 0) break;
+        if (bj >= 0) {
+            while (s.c0[bj] != bk) {
+                int t = s.c0[bj];
+                if (isS[t]) mv(t, 2 * s.pos[bk] + 1);
+                else {
+                    int np2 = BPARK ? parkNp2(s, t) : BOTTOM2;
+                    if (np2 < 2 * s.pos[bk]) np2 = BOTTOM2;  // k より下へ行かないなら一番下
+                    mv(t, np2);
+                }
+                statExpose++;
+            }
+        }
+        statGain += (long long)__builtin_popcountll((s.disp ^ T) & supp[bk]);
+        mv(bk, -1);
+        statUses++;
+    }
+    // 3. 残りを単セルで (誤ったステンシルが出たら一番下へ)
+    greedyComplete(s, T, ops);
+    cur = s;
+    return ops;
+}
+
+
+// ---- MODE=1 / HALF=1: 半駐車つきマクロ方策 ----
+// painted[k]: 一番上へ塗ったステンシル (次に外すまで)。駐車中のステンシルは高々その駐車窓でだけ見える
+bool painted[K];
+int HALF;
+long long statFlipExtra = 0;
+
+static inline u64 topMask(const State& s, int k) {
+    u64 Tk = 0, m = supp[k];
+    while (m) { int j = __builtin_ctzll(m); m &= m - 1; if (s.c0[j] == k) Tk |= 1ULL << j; }
+    return Tk;
+}
+
+// 窓 j で k を np2 へ動かした後の (top, sec)
+static inline void afterMoveAt(const State& s, int k, int np2, int j, int& t, int& u) {
+    int a0, a1;
+    if (s.c0[j] == k) { a0 = s.c1[j]; a1 = s.c2[j]; }
+    else if (s.c1[j] == k) { a0 = s.c0[j]; a1 = s.c2[j]; }
+    else { a0 = s.c0[j]; a1 = s.c1[j]; }
+    if (a0 != 255 && 2 * s.pos[a0] < np2) { t = a0; u = (a1 != 255 && 2 * s.pos[a1] < np2) ? a1 : k; }
+    else { t = k; u = a0; }
+}
+
+// 塗ったステンシル k を外す位置: 支持窓のうち単セルが最も深い窓 p で、p の単セルの上/間/下のうち良いもの
+int removeNp2(const State& s, int k, u64 T) {
+    int p = -1, lop = -1, L2 = -1;
+    u64 m = supp[k];
+    while (m) {
+        int j = __builtin_ctzll(m); m &= m - 1;
+        int lo = max((int)s.pos[singleOf[j][0]], (int)s.pos[singleOf[j][1]]);
+        if (lo > lop) { L2 = lop; lop = lo; p = j; }
+        else if (lo > L2) L2 = lo;
+    }
+    int hi = min((int)s.pos[singleOf[p][0]], (int)s.pos[singleOf[p][1]]);
+    int cands[3] = {2 * hi - 1, 2 * hi + 1, 2 * lop + 1};
+    int best = 2 * lop + 1;
+    double bs = 1e9;
+    int tp = (T >> p) & 1;
+    for (int i = (HALF ? 0 : 2); i < 3; i++) {
+        int np2 = cands[i];
+        if (np2 <= 2 * L2 + 1) continue;      // 他の支持窓の単セルより下でなければならない
+        if (np2 <= 2 * s.pos[k]) continue;    // 下げる方向のみ
+        int t, u;
+        afterMoveAt(s, k, np2, p, t, u);
+        double sc = (colorAt(t, p) != tp ? 1.0 : 0.0) + (u != 255 && colorAt(u, p) == colorAt(t, p) ? 0.6 : 0.0) + i * 0.01;
+        if (sc < bs) { bs = sc; best = np2; }
+    }
+    return best;
+}
+
+vector<pair<int, int>> solveMacro2(u64 T, int b) {
+    State s = cur;
+    fullCalc(s, T);
+    vector<pair<int, int>> ops;
+    auto mv = [&](int k, int np2) { int d = applyMove(s, k, np2, T); ops.push_back({k, d}); };
+    auto removeK = [&](int k) { mv(k, removeNp2(s, k, T)); painted[k] = false; statRemove++; };
+    // 1. 塗ったステンシルで誤り窓があるものを外す
+    while (true) {
+        int found = -1;
+        u64 bad = s.disp ^ T;
+        while (bad) {
+            int j = __builtin_ctzll(bad); bad &= bad - 1;
+            if (painted[s.c0[j]]) { found = s.c0[j]; break; }
+        }
+        if (found < 0) break;
+        removeK(found);
+    }
+    // 2. 一致ステンシルを露出して一番上へ
+    const vector<int>& cand = matchList[b];
+    while (true) {
+        double bestNet = NETTH;
+        int bk = -1, bj = -1;
+        u64 badNow = s.disp ^ T;
+        for (int k : cand) {
+            if (painted[k]) continue;
+            u64 Tk = topMask(s, k);
+            int gain = __builtin_popcountll(badNow & supp[k]);
+            int e = 1000, ej = -1;
+            if (Tk) { e = 0; ej = -1; }
+            else {
+                u64 m = supp[k];
+                int pk = s.pos[k];
+                while (m) {
+                    int j = __builtin_ctzll(m); m &= m - 1;
+                    if (painted[s.c0[j]]) continue;
+                    int c = 0;
+                    for (uint8_t x : column_[j]) c += s.pos[x] < pk;
+                    // 誤り窓なら最初の1手は必要な反転を兼ねる
+                    int ce = c - (int)((badNow >> j) & 1);
+                    if (ce < e) { e = ce; ej = j; }
+                }
+            }
+            double net = gain - e - 1 - REM;
+            if (net > bestNet) { bestNet = net; bk = k; bj = ej; }
+        }
+        if (bk < 0) break;
+        if (bj >= 0) {
+            // 邪魔な紙を上から順に、相対順を保って k の直下へ
+            int last = bk;
+            while (s.c0[bj] != bk) {
+                int t = s.c0[bj];
+                mv(t, 2 * s.pos[last] + 1);
+                last = t;
+                statExpose++;
+            }
+        }
+        statGain += (long long)__builtin_popcountll((s.disp ^ T) & supp[bk]);
+        mv(bk, -1);
+        painted[bk] = true;
+        statUses++;
+    }
+    // 3. 反転: 誤り窓の最上位を、正しい色の最初の紙の直下へ (c1 が正しければ c1 の直下)
+    int guard = 0;
+    while (guard++ < 300) {
+        u64 bad = s.disp ^ T;
+        if (!bad) break;
+        int j = __builtin_ctzll(bad);
+        int t = s.c0[j];
+        if (painted[t]) { removeK(t); continue; }
+        int tj = (T >> j) & 1;
+        // 列 j で t より下の、正しい色の最初の紙
+        int q = -1, pq = 1000;
+        for (uint8_t x : column_[j]) {
+            int px = s.pos[x];
+            if (px > s.pos[t] && px < pq && colorAt(x, j) == tj) { pq = px; q = x; }
+        }
+        if (q < 0) break;  // 起きないはず
+        if (q != s.c1[j]) statFlipExtra++;
+        mv(t, 2 * pq + 1);
+    }
+    if (s.disp != T) {
+        // 保険
+        for (int k = 0; k < K; k++) painted[k] = false;
+        greedyComplete(s, T, ops);
+    }
+    cur = s;
+    return ops;
+}
+
+
+// ---- MODE=2: アンカー方策 ----
+// 窓を深さ順 (rank) に並べ、各窓の「アンカー」(その窓に属する紙: 単セル / その窓に駐車するステンシル) を
+// 重ね順の連続区間に置く。ステンシル k は深い窓 p_k に駐車し、支持は A_k ∩ {rank ≤ rank(p_k)}。
+// → k は p_k 以外の支持窓では必ず (浅い窓の区間に) 隠れる。深い窓はステンシルだけで両色をまかない単セルを省く。
+int anchorWin[K];
+int rankOfWin[N];
+long long statReinsert = 0;
+long long statL2 = 0, statL2Gain = 0, statL2Exp = 0;
+double REINS;      // 戻す位置の好み (+: 区間の上, -: 下)
+int PREM; double PREMTH; long long statPrem = 0;
+int L2;            // 第2層 (目標のステンシルの下に、他のステンシルを部分的に差し込む)
+double L2TH;       // 第2層の採用しきい値
+
+struct PaperDef { u64 supp, colr; bool single; int win; };
+
+vector<PaperDef> designAnchor(int D, int NP, double saTime, double t0sec) {
+    // 1. ペア (一致集合が大きい順に貪欲)
+    vector<tuple<int, int, int>> pr;
+    for (int a = 0; a < P_; a++)
+        for (int b = a + 1; b < P_; b++) pr.push_back({64 - __builtin_popcountll(tgt[a] ^ tgt[b]), a, b});
+    sort(pr.rbegin(), pr.rend());
+    vector<bool> used(P_, false);
+    vector<u64> A, C;
+    vector<int> PA, PB;
+    for (auto [ag, a, b] : pr) {
+        if ((int)A.size() >= NP) break;
+        if (used[a] || used[b]) continue;
+        used[a] = used[b] = true;
+        u64 S = ~(tgt[a] ^ tgt[b]);
+        A.push_back(S); C.push_back(tgt[a] & S);
+        PA.push_back(a); PB.push_back(b);
+    }
+    NP = (int)A.size();
+    // 2. 窓の並び win[r] と ステンシル→深いスロット r_k (64-D..63)
+    vector<int> win(N);
+    iota(win.begin(), win.end(), 0);
+    // 焼きなまし用の高速な乱数 (xorshift64)。AHC_SARNG=0 で mt19937
+    struct XRng {
+        u64 x; bool mt; mt19937 m;
+        explicit XRng(unsigned sd, bool useMt) : x(0x9E3779B97F4A7C15ULL ^ ((u64)sd * 0xBF58476D1CE4E5B9ULL)), mt(useMt), m(sd) {}
+        typedef unsigned result_type;
+        static constexpr unsigned min() { return 0; }
+        static constexpr unsigned max() { return 0xffffffffu; }
+        unsigned operator()() {
+            if (mt) return m();
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            return (unsigned)(x >> 32);
+        }
+    };
+    XRng rg((unsigned)envd("AHC_SASEED", 2024), envd("AHC_SARNG", 1) == 0);
+    int base = N - D;
+    int cap = (NP + D - 1) / D;
+    vector<int> slot(NP, -1);
+    vector<int> cnt(N, 0);
+    // 貪欲: 深いスロットから
+    {
+        vector<bool> asg(NP, false);
+        for (int r = N - 1; r >= base; r--) {
+            int p = win[r];
+            u64 pre = 0;
+            for (int q = 0; q <= r; q++) pre |= 1ULL << win[q];
+            vector<pair<int, int>> cs;
+            for (int k = 0; k < NP; k++) if (!asg[k] && (A[k] >> p & 1)) cs.push_back({-__builtin_popcountll(A[k] & pre), k});
+            sort(cs.begin(), cs.end());
+            for (int i = 0; i < (int)cs.size() && cnt[r] < cap; i++) { asg[cs[i].second] = true; slot[cs[i].second] = r; cnt[r]++; }
+        }
+        for (int k = 0; k < NP; k++) if (!asg[k]) {
+            // 空きのあるスロットへ (制約違反は SA で直す)
+            for (int r = N - 1; r >= base; r--) if (cnt[r] < cap) { slot[k] = r; cnt[r]++; asg[k] = true; break; }
+        }
+    }
+    // 評価: 目的 = Σ|S_k| - κ Σ_r c_r(c_r-1) (露出コスト) - 違反ペナルティ
+    double KAPPA = envd("AHC_KAPPA", 1.0);
+    int LOCSW = (int)envd("AHC_LOCSW", 15);  // 窓入れ替えのうち近傍入れ替えの割合 (/16)
+    int SAMODE = (int)envd("AHC_SAMODE", 2);  // 0: 旧 (固定容量), 1: 可変容量 + ペア組み替え, 2: 1 の差分評価版
+    auto evalAll = [&](const vector<int>& w, const vector<int>& sl) {
+        u64 pre[N];
+        u64 m = 0;
+        for (int r = 0; r < N; r++) { m |= 1ULL << w[r]; pre[r] = m; }
+        double v = 0;
+        int viol = 0;
+        int has[N][2], cntR[N];
+        memset(has, 0, sizeof(has));
+        memset(cntR, 0, sizeof(cntR));
+        for (int k = 0; k < NP; k++) {
+            int r = sl[k], p = w[r];
+            if (!(A[k] >> p & 1)) { viol++; continue; }
+            v += __builtin_popcountll(A[k] & pre[r]);
+            has[r][(C[k] >> p) & 1] = 1;
+            cntR[r]++;
+        }
+        if (SAMODE == 0) {
+            for (int r = base; r < N; r++) if (!(has[r][0] && has[r][1])) viol++;
+        } else {
+            int papers = NP;
+            for (int r = 0; r < N; r++) {
+                papers += (!has[r][0]) + (!has[r][1]);
+                v -= KAPPA * cntR[r] * (cntR[r] - 1);
+            }
+            if (papers > K) viol += papers - K;
+        }
+        return v - 1000.0 * viol;
+    };
+    double curv = evalAll(win, slot);
+    double bestv = curv;
+    vector<int> bw = win, bs = slot;
+    vector<int> bPA = PA, bPB = PB;
+    auto tstart = chrono::steady_clock::now();
+    long long it = 0;
+    double T0 = envd("AHC_T0", 1.0), T1 = envd("AHC_T1", 0.05);
+    double temp = T0;
+    auto setPair = [&](int k, int a, int b2) { PA[k] = a; PB[k] = b2; A[k] = ~(tgt[a] ^ tgt[b2]); C[k] = tgt[a] & A[k]; };
+    // 反復回数固定で決定的に (AHC_SAIT)。saTime は暴走防止の安全弁 (通常は届かない)
+    long long SAIT = (long long)envd("AHC_SAIT", 8000000);
+    if (SAMODE == 2) {
+        // 差分評価版 (SAMODE=1 と同じ目的関数)
+        u64 pre[N];
+        auto rebuildPre = [&](int lo, int hi) {
+            u64 m = lo > 0 ? pre[lo - 1] : 0;
+            for (int r = lo; r <= hi; r++) { m |= 1ULL << win[r]; pre[r] = m; }
+        };
+        rebuildPre(0, N - 1);
+        vector<vector<int>> mem(N);
+        for (int k = 0; k < NP; k++) mem[slot[k]].push_back(k);
+        int cnt[N], hc[N][2];
+        memset(cnt, 0, sizeof(cnt)); memset(hc, 0, sizeof(hc));
+        long long sumF = 0; double pen = 0; int missing = 2 * N, vio = 0;
+        // 浅い窓の重み (06): ランク < WR0 の窓を 1+WA 倍に数える
+        double WA = envd("AHC_WA", 0.5); int WR0 = (int)envd("AHC_WR0", 30);
+        double sumW = 0;
+        auto contrib = [&](int k, int sg) {
+            int r = slot[k], p = win[r];
+            if (A[k] >> p & 1) {
+                sumF += sg * __builtin_popcountll(A[k] & pre[r]);
+                if (WA != 0) sumW += sg * WA * __builtin_popcountll(A[k] & pre[min(r, WR0 - 1)]);
+                int c = (C[k] >> p) & 1;
+                int b0 = (hc[r][c] == 0);
+                hc[r][c] += sg;
+                missing += (hc[r][c] == 0) - b0;
+                pen -= KAPPA * cnt[r] * (cnt[r] - 1);
+                cnt[r] += sg;
+                pen += KAPPA * cnt[r] * (cnt[r] - 1);
+            } else vio += sg;
+        };
+        for (int k = 0; k < NP; k++) contrib(k, +1);
+        auto objv = [&]() { return (double)sumF + sumW - pen - 1000.0 * (vio + max(0, NP + missing - K)); };
+        curv = objv();
+        bestv = curv;
+        auto replaceIn = [&](vector<int>& v, int from, int to) { for (auto& x : v) if (x == from) { x = to; return; } };
+        auto eraseIn = [&](vector<int>& v, int x) { for (size_t i = 0; i < v.size(); i++) if (v[i] == x) { v[i] = v.back(); v.pop_back(); return; } };
+        vector<int> aff;
+        static float logT[65536];
+        for (int i = 0; i < 65536; i++) logT[i] = (float)log((i + 0.5) / 65536.0);
+        while (it < SAIT) {
+            if ((it & 1023) == 0) {
+                double el = chrono::duration<double>(chrono::steady_clock::now() - tstart).count();
+                if (el > saTime) break;
+                temp = T0 * pow(T1 / T0, (double)it / SAIT);
+            }
+            it++;
+            unsigned rr = rg();
+            int typ = rr & 3;
+            auto accept = [&](double nv) { return nv >= curv || nv - curv > temp * logT[rg() & 65535]; };
+            if (typ == 0) {
+                int a = rg() % NP, b2 = rg() % NP;
+                if (slot[a] == slot[b2]) continue;
+                auto doit = [&]() {
+                    contrib(a, -1); contrib(b2, -1);
+                    replaceIn(mem[slot[a]], a, b2); replaceIn(mem[slot[b2]], b2, a);
+                    swap(slot[a], slot[b2]);
+                    contrib(a, +1); contrib(b2, +1);
+                };
+                doit();
+                double nv = objv();
+                if (accept(nv)) curv = nv; else doit();
+            } else if (typ == 1) {
+                int a = rg() % N, b2;
+                if ((int)(rg() % 16) < LOCSW) { b2 = a + 1 + rg() % 6; if (b2 >= N) continue; }
+                else { b2 = rg() % N; if (b2 == a) continue; }
+                int lo = min(a, b2), hi = max(a, b2);
+                // 端のスロット (lo, hi) のステンシルだけ contrib で入れ替え、間のスロットは
+                // 接頭辞から x=win[lo] が抜けて y=win[hi] が入るだけなので差分 [y∈A]−[x∈A] で足す
+                aff.clear();
+                for (int k : mem[lo]) aff.push_back(k);
+                for (int k : mem[hi]) aff.push_back(k);
+                int x = win[lo], y = win[hi];
+                long long midF = 0; double extraW = 0;
+                bool crossW = (WA != 0 && lo <= WR0 - 1 && WR0 - 1 < hi);
+                for (int r = lo + 1; r < hi; r++) {
+                    int pr = win[r];
+                    for (int k : mem[r]) if (A[k] >> pr & 1) {
+                        int dd = (int)((A[k] >> y) & 1) - (int)((A[k] >> x) & 1);
+                        midF += dd;
+                        if (WA != 0 && (r <= WR0 - 1 || crossW)) extraW += WA * dd;
+                    }
+                }
+                if (crossW) {
+                    int ex = 0;
+                    for (int r = hi + 1; r < N; r++) for (int k : mem[r]) if (A[k] >> win[r] & 1) ex += (int)((A[k] >> y) & 1) - (int)((A[k] >> x) & 1);
+                    extraW += WA * ex;
+                }
+                int dirW = 1;
+                auto doit = [&]() {
+                    for (int k : aff) contrib(k, -1);
+                    swap(win[lo], win[hi]);
+                    rebuildPre(lo, hi);
+                    for (int k : aff) contrib(k, +1);
+                    sumF += dirW * midF;
+                    sumW += dirW * extraW; dirW = -dirW;
+                };
+                doit();
+                double nv = objv();
+                if (accept(nv)) curv = nv; else doit();
+            } else if (typ == 2) {
+                int k = rg() % NP;
+                int r = rg() % N;
+                if (r == slot[k] || !(A[k] >> win[r] & 1)) continue;
+                int old = slot[k];
+                auto mvk = [&](int to) {
+                    contrib(k, -1);
+                    eraseIn(mem[slot[k]], k); mem[to].push_back(k);
+                    slot[k] = to;
+                    contrib(k, +1);
+                };
+                mvk(r);
+                double nv = objv();
+                if (accept(nv)) curv = nv; else mvk(old);
+            } else {
+                int k1 = rg() % NP, k2 = rg() % NP;
+                if (k1 == k2) continue;
+                int a1 = PA[k1], b1 = PB[k1], a2 = PA[k2], b2 = PB[k2];
+                contrib(k1, -1); contrib(k2, -1);
+                if (rg() & 1) { setPair(k1, a1, a2); setPair(k2, b1, b2); }
+                else { setPair(k1, a1, b2); setPair(k2, b1, a2); }
+                contrib(k1, +1); contrib(k2, +1);
+                double nv = objv();
+                if (accept(nv)) curv = nv;
+                else {
+                    contrib(k1, -1); contrib(k2, -1);
+                    setPair(k1, a1, b1); setPair(k2, a2, b2);
+                    contrib(k1, +1); contrib(k2, +1);
+                }
+            }
+            if (curv > bestv) { bestv = curv; bw = win; bs = slot; bPA = PA; bPB = PB; }
+        }
+        // 検算
+        if (getenv("AHC_DBG")) {
+            double fw = 0; long long ff = 0;
+            for (int k = 0; k < NP; k++) {
+                int r = slot[k], p = win[r];
+                if (!(A[k] >> p & 1)) continue;
+                ff += __builtin_popcountll(A[k] & pre[r]);
+                fw += WA * __builtin_popcountll(A[k] & pre[min(r, WR0 - 1)]);
+            }
+            cerr << "SA incr sumF=" << sumF << " full=" << ff << " sumW=" << sumW << " full=" << fw << endl;
+            vector<int> tPA = PA, tPB = PB;
+            for (int k = 0; k < NP; k++) setPair(k, bPA[k], bPB[k]);
+            cerr << "SA best=" << bestv << " recheck=" << evalAll(bw, bs) << endl;
+            for (int k = 0; k < NP; k++) setPair(k, tPA[k], tPB[k]);
+        }
+    } else {
+    // 反復回数固定で決定的に (AHC_SAIT)。saTime は暴走防止の安全弁 (通常は届かない)
+    long long SAIT = (long long)envd("AHC_SAIT", 4000000);
+    while (it < SAIT) {
+        if ((it & 255) == 0) {
+            double el = chrono::duration<double>(chrono::steady_clock::now() - tstart).count();
+            if (el > saTime) break;
+            temp = T0 * pow(T1 / T0, (double)it / SAIT);
+        }
+        it++;
+        int typ = rg() % (SAMODE == 0 ? 3 : 4);
+        auto accept = [&](double nv) { return nv >= curv || exp((nv - curv) / temp) > (rg() % 100000) / 100000.0; };
+        if (typ == 0) {
+            int a = rg() % NP, b2 = rg() % NP;
+            if (slot[a] == slot[b2]) continue;
+            swap(slot[a], slot[b2]);
+            double nv = evalAll(win, slot);
+            if (accept(nv)) curv = nv; else swap(slot[a], slot[b2]);
+        } else if (typ == 1 || (SAMODE == 0 && typ == 2)) {
+            int a = rg() % N, b2 = (SAMODE == 0 && typ == 1) ? base + rg() % D : rg() % N;
+            if (a == b2) continue;
+            swap(win[a], win[b2]);
+            double nv = evalAll(win, slot);
+            if (accept(nv)) curv = nv; else swap(win[a], win[b2]);
+        } else if (typ == 2) {
+            // 可変容量: ステンシルを別のスロットへ (その窓を覆うものに限る)
+            int k = rg() % NP;
+            int r = rg() % N;
+            if (r == slot[k] || !(A[k] >> win[r] & 1)) continue;
+            int old = slot[k];
+            slot[k] = r;
+            double nv = evalAll(win, slot);
+            if (accept(nv)) curv = nv; else slot[k] = old;
+        } else {
+            // ペア組み替え
+            int k1 = rg() % NP, k2 = rg() % NP;
+            if (k1 == k2) continue;
+            int a1 = PA[k1], b1 = PB[k1], a2 = PA[k2], b2 = PB[k2];
+            if (rg() & 1) { setPair(k1, a1, a2); setPair(k2, b1, b2); }
+            else { setPair(k1, a1, b2); setPair(k2, b1, a2); }
+            double nv = evalAll(win, slot);
+            if (accept(nv)) curv = nv; else { setPair(k1, a1, b1); setPair(k2, a2, b2); }
+        }
+        if (curv > bestv) { bestv = curv; bw = win; bs = slot; bPA = PA; bPB = PB; }
+    }
+    }
+    for (int k = 0; k < NP; k++) setPair(k, bPA[k], bPB[k]);
+    win = bw; slot = bs;
+    // 3. 実行可能化: 駐車窓を覆わないステンシルは捨てる → 紙が K 枚を超えるなら冗長なステンシルを捨てる
+    vector<bool> keep(NP, true);
+    for (int k = 0; k < NP; k++) if (!(A[k] >> win[slot[k]] & 1)) keep[k] = false;
+    auto prefOf = [&](int r) { u64 m = 0; for (int q = 0; q <= r; q++) m |= 1ULL << win[q]; return m; };
+    auto countPapers = [&]() {
+        int c = 0;
+        for (int r = 0; r < N; r++) {
+            int has[2] = {0, 0};
+            for (int k = 0; k < NP; k++) if (keep[k] && slot[k] == r) { c++; has[(C[k] >> win[r]) & 1]++; }
+            c += (!has[0]) + (!has[1]);
+        }
+        return c;
+    };
+    for (int guard = 0; guard < 300 && countPapers() > K; guard++) {
+        int bk = -1, bsz = 1000;
+        for (int k = 0; k < NP; k++) {
+            if (!keep[k]) continue;
+            int r = slot[k], j = win[r], c = (C[k] >> j) & 1;
+            int same = 0, tot = 0;
+            for (int q = 0; q < NP; q++) if (keep[q] && slot[q] == r) { tot++; if ((int)((C[q] >> j) & 1) == c) same++; }
+            int sz = __builtin_popcountll(A[k] & prefOf(r)) + (same < 2 ? 100 : 0);  // その色の唯一の提供者は後回し
+            if (sz < bsz) { bsz = sz; bk = k; }
+        }
+        if (bk < 0) break;
+        keep[bk] = false;  // 枚数は単調非増加。全部捨てれば単セル 128 枚になるので必ず K 以下に収まる
+    }
+    for (int r = 0; r < N; r++) rankOfWin[win[r]] = r;
+    // 4. 紙の生成 (初期の重ね順)
+    vector<PaperDef> papers;
+    u64 pre = 0;
+    double sumS = 0, sumA = 0; int nk = 0;
+    for (int r = 0; r < N; r++) {
+        int j = win[r];
+        pre |= 1ULL << j;
+        vector<PaperDef> col[2];
+        for (int k = 0; k < NP; k++) {
+            if (!keep[k] || slot[k] != r) continue;
+            u64 S = A[k] & pre;
+            sumS += __builtin_popcountll(S); sumA += __builtin_popcountll(A[k]); nk++;
+            col[(C[k] >> j) & 1].push_back(PaperDef{S, C[k] & S, false, j});
+        }
+        for (int c = 0; c < 2; c++) if (col[c].empty()) col[c].push_back(PaperDef{1ULL << j, c ? (1ULL << j) : 0ULL, true, j});
+        // 区間内の並び: 色を交互に (上 2 枚が異色になるように)
+        size_t i0 = 0, i1 = 0;
+        int turn = (col[0].size() >= col[1].size()) ? 0 : 1;
+        while (i0 < col[0].size() || i1 < col[1].size()) {
+            if (turn == 0 && i0 < col[0].size()) papers.push_back(col[0][i0++]);
+            else if (turn == 1 && i1 < col[1].size()) papers.push_back(col[1][i1++]);
+            else if (i0 < col[0].size()) papers.push_back(col[0][i0++]);
+            else papers.push_back(col[1][i1++]);
+            turn ^= 1;
+        }
+    }
+    {
+        int hist[20] = {0};
+        string rk;
+        for (int r = 0; r < N; r++) { int c = 0; for (int k = 0; k < NP; k++) if (keep[k] && slot[k] == r) c++; hist[min(c, 19)]++; rk += to_string(c) + (r % 8 == 7 ? "|" : ""); }
+        cerr << "design: stencils=" << nk << " avgS=" << sumS / max(1, nk) << " avgA=" << sumA / max(1, nk) << " SAit=" << it << " capByRank=" << rk << endl;
+    }
+    return papers;
+}
+
+vector<pair<int, int>> solveAnchor(u64 T, int b) {
+    State s = cur;
+    fullCalc(s, T);
+    vector<pair<int, int>> ops;
+    auto mv = [&](int k, int np2) { int d = applyMove(s, k, np2, T); ops.push_back({k, d}); };
+    // p の (塗られていない) アンカーを上から
+    auto anchorsAt = [&](int p, vector<int>& out) {
+        out.clear();
+        for (uint8_t x : column_[p]) if (anchorWin[x] == p && !painted[x]) out.push_back(x);
+        sort(out.begin(), out.end(), [&](int a, int c) { return s.pos[a] < s.pos[c]; });
+    };
+    vector<int> anc;
+    auto reinsert = [&](int k) {
+        int p = anchorWin[k];
+        anchorsAt(p, anc);
+        if (anc.empty()) { mv(k, BOTTOM2); painted[k] = false; return; }  // 起きないはず
+        int tp = (T >> p) & 1;
+        int best = -1; double bsc = 1e9;
+        int L = (int)anc.size();
+        for (int i = 0; i <= L; i++) {
+            int np2 = (i == 0) ? 2 * s.pos[anc[0]] - 1 : 2 * s.pos[anc[i - 1]] + 1;
+            if (np2 <= 2 * s.pos[k]) continue;
+            int t, u;
+            afterMoveAt(s, k, np2, p, t, u);
+            double sc = (colorAt(t, p) != tp ? 1.0 : 0.0) + (u != 255 && colorAt(u, p) == colorAt(t, p) ? 0.6 : 0.0) + i * REINS;
+            if (sc < bsc) { bsc = sc; best = np2; }
+        }
+        if (best < 0) best = 2 * s.pos[anc.back()] + 1;
+        mv(k, best);
+        painted[k] = false;
+        statRemove++;
+    };
+    // 1. 誤り窓で最上位の塗ったステンシルを戻す
+    //    PREM=1: 区間へ戻す代わりに「ランク θ 以上の区間の直上」へ下げ、深い側の見えている窓 (今回の目標と一致) を残す
+    u64 newMain = 0; int newP = -1;
+    for (int k : matchList[b]) if (!painted[k]) { newMain |= supp[k]; newP = anchorWin[k]; }
+    for (int guard = 0; guard < 200; guard++) {
+        int found = -1;
+        u64 bad = s.disp ^ T;
+        while (bad) {
+            int j = __builtin_ctzll(bad); bad &= bad - 1;
+            if (painted[s.c0[j]]) { found = s.c0[j]; break; }
+        }
+        if (found < 0) break;
+        bool done = false;
+        if (PREM && anchorWin[found] >= 0) {
+            int k = found;
+            int regTop[N + 1];
+            for (int r = 0; r <= N; r++) regTop[r] = 1000;
+            for (int x = 0; x < K; x++) {
+                if (anchorWin[x] < 0 || painted[x] || !supp[x]) continue;
+                int r = rankOfWin[anchorWin[x]];
+                regTop[r] = min(regTop[r], (int)s.pos[x]);
+            }
+            for (int r = N - 1; r >= 0; r--) regTop[r] = min(regTop[r], regTop[r + 1]);
+            int rp = rankOfWin[anchorWin[k]];
+            int th = 1, ip = -1;
+            u64 V = 0;
+            bool ok = false;
+            for (int it2 = 0; it2 < 10 && th <= rp; it2++) {
+                ip = regTop[th];
+                if (ip >= 1000 || ip <= s.pos[k]) break;
+                V = 0;
+                int mb = -1;
+                u64 m = supp[k];
+                while (m) {
+                    int j = __builtin_ctzll(m); m &= m - 1;
+                    if (rankOfWin[j] < th) continue;
+                    int t0 = s.c0[j];
+                    if (t0 == k || s.pos[t0] >= ip) {
+                        V |= 1ULL << j;
+                        bool need = !(newMain >> j & 1) || j == newP;
+                        if (need && (colorAt(k, j) != (int)((T >> j) & 1) || j == newP)) mb = max(mb, rankOfWin[j]);
+                    }
+                }
+                if (mb < 0) { ok = true; break; }
+                th = mb + 1;
+            }
+            if (ok && V) {
+                // 区間へ戻した場合に V ∖ newMain で誤りになる窓 (直下の紙の色) と比べる
+                int gain = 0;
+                u64 m = V & ~newMain;
+                while (m) {
+                    int j = __builtin_ctzll(m); m &= m - 1;
+                    if (s.c0[j] == k && colorAt(s.c1[j], j) != (int)((T >> j) & 1)) gain++;
+                }
+                if (gain > REM + PREMTH) {
+                    int q = s.ord[ip];
+                    mv(k, 2 * s.pos[q] - 1);
+                    statPrem++;
+                    done = true;
+                }
+            }
+        }
+        if (!done) reinsert(found);
+    }
+    // 2. 一致ステンシルを駐車窓で露出して一番上へ
+    const vector<int>& cand = matchList[b];
+    for (int guard = 0; guard < 20; guard++) {
+        double bestNet = NETTH;
+        int bk = -1;
+        u64 badNow = s.disp ^ T;
+        for (int k : cand) {
+            if (painted[k]) {
+                // 前の注文から残っている (第2層などで部分的に塗られた) 一致ステンシル: 見えていればそのまま一番上へ
+                if (s.c0[0] == k && s.pos[k] == 0) continue;
+                if (!topMask(s, k)) continue;
+                int gain = __builtin_popcountll(badNow & supp[k]);
+                double net = gain - 1;
+                if (gain > 0 && net > bestNet) { bestNet = net; bk = k; }
+                continue;
+            }
+            int p = anchorWin[k];
+            if (p < 0 || !(supp[k] >> p & 1)) continue;
+            if (painted[s.c0[p]]) continue;
+            anchorsAt(p, anc);
+            if ((int)anc.size() <= 1) continue;  // 最後のアンカーは塗らない
+            int blockers = 0;
+            for (int x : anc) { if (x == k) break; blockers++; }
+            int gain = __builtin_popcountll(badNow & supp[k]);
+            int e = blockers - (blockers > 0 ? (int)((badNow >> p) & 1) : 0);
+            double net = gain - e - 1 - REM;
+            if (net > bestNet) { bestNet = net; bk = k; }
+        }
+        if (bk < 0) {
+            if (guard == 0 && getenv("AHC_DBG2")) {
+                for (int k : cand) {
+                    int p = anchorWin[k];
+                    int why = 0;
+                    if (painted[k]) why = 1;
+                    else if (p < 0 || !(supp[k] >> p & 1)) why = 2;
+                    else if (painted[s.c0[p]]) why = 3;
+                    else { anchorsAt(p, anc); if ((int)anc.size() <= 1) why = 4; else why = 5; }
+                    cerr << "skip k=" << k << " why=" << why << " gain=" << __builtin_popcountll(badNow & supp[k]) << endl;
+                }
+                if (cand.empty()) cerr << "skip nocand" << endl;
+            }
+            break;
+        }
+        if (painted[bk]) {
+            statGain += (long long)__builtin_popcountll((s.disp ^ T) & supp[bk]);
+            mv(bk, -1);
+            statUses++;
+            continue;
+        }
+        int p = anchorWin[bk];
+        int last = bk;
+        for (int g2 = 0; g2 < 64 && s.c0[p] != bk; g2++) {
+            int t = s.c0[p];
+            mv(t, 2 * s.pos[last] + 1);
+            last = t;
+            statExpose++;
+        }
+        statGain += (long long)__builtin_popcountll((s.disp ^ T) & supp[bk]);
+        mv(bk, -1);
+        painted[bk] = true;
+        statUses++;
+    }
+
+    // 2b. 第2層: 他のステンシル k' を、塗った紙の下 (ランク θ 以上の区間の直上) へ差し込む。
+    //     k' が最上位になる窓 V で目標と一致していること (一致しない窓が出ないよう θ を深くする)。
+    if (L2) {
+        for (int guard = 0; guard < 6; guard++) {
+            // 区間ごとの最上位 (塗られていない紙)
+            int regTop[N + 1];
+            for (int r = 0; r <= N; r++) regTop[r] = 1000;
+            for (int x = 0; x < K; x++) {
+                if (anchorWin[x] < 0 || painted[x] || !supp[x]) continue;
+                int r = rankOfWin[anchorWin[x]];
+                regTop[r] = min(regTop[r], (int)s.pos[x]);
+            }
+            for (int r = N - 1; r >= 0; r--) regTop[r] = min(regTop[r], regTop[r + 1]);
+            u64 badNow = s.disp ^ T;
+            double bestNet = L2TH;
+            int bk = -1, bip = -1;
+            for (int k = 0; k < K; k++) {
+                if (isS[k] || painted[k] || !supp[k] || anchorWin[k] < 0) continue;
+                int p = anchorWin[k];
+                if (painted[s.c0[p]]) continue;
+                int rp = rankOfWin[p];
+                int th = 0, ip = 0;
+                u64 V = 0;
+                bool ok = false;
+                for (int it2 = 0; it2 < 8; it2++) {
+                    if (th > rp) break;
+                    ip = regTop[th];
+                    if (ip >= 1000) break;
+                    V = 0;
+                    u64 m = supp[k];
+                    int mb = -1;
+                    while (m) {
+                        int j = __builtin_ctzll(m); m &= m - 1;
+                        int t0 = s.c0[j];
+                        if (t0 == k || s.pos[t0] >= ip) {
+                            if (rankOfWin[j] < th) continue;
+                            V |= 1ULL << j;
+                            if (colorAt(k, j) != (int)((T >> j) & 1)) mb = max(mb, rankOfWin[j]);
+                        }
+                    }
+                    if (mb < 0) { ok = true; break; }
+                    th = mb + 1;
+                }
+                if (!ok) continue;
+                int gain = __builtin_popcountll(V & badNow);
+                if (gain <= 0) continue;
+                anchorsAt(p, anc);
+                if ((int)anc.size() <= 1) continue;
+                int blockers = 0;
+                for (int x : anc) { if (x == k) break; blockers++; }
+                int e = blockers - (blockers > 0 ? (int)((badNow >> p) & 1) : 0);
+                double net = gain - e - 1 - REM;
+                if (net > bestNet) { bestNet = net; bk = k; bip = ip; }
+            }
+            if (bk < 0) break;
+            int p = anchorWin[bk];
+            int last = bk;
+            for (int g2 = 0; g2 < 64 && s.c0[p] != bk; g2++) {
+                int t = s.c0[p];
+                mv(t, 2 * s.pos[last] + 1);
+                last = t;
+                statL2Exp++;
+            }
+            // 露出で位置がずれるので差し込み位置 (区間 θ の最上位紙の直上) を取り直す: bip の紙を記録しておく
+            // bip は露出前の位置。露出は p の区間内の並べ替えだけなので、区間の先頭紙は不変とみなせる
+            int q = s.ord[bip];
+            u64 before = s.disp ^ T;
+            mv(bk, 2 * s.pos[q] - 1);
+            painted[bk] = true;
+            statL2++;
+            statL2Gain += __builtin_popcountll(before & ~(s.disp ^ T));
+        }
+    }
+    // 3. 反転: 誤り窓の最上位アンカーを、正しい色の最初のアンカーの直下へ
+    int guard = 0;
+    while (guard++ < 400) {
+        u64 bad = s.disp ^ T;
+        if (!bad) break;
+        int j = __builtin_ctzll(bad);
+        int t = s.c0[j];
+        if (painted[t]) { reinsert(t); continue; }
+        int tj = (T >> j) & 1;
+        int q = -1, pq = 1000;
+        for (uint8_t x : column_[j]) {
+            if (anchorWin[x] != j || painted[x]) continue;
+            int px = s.pos[x];
+            if (px > s.pos[t] && px < pq && colorAt(x, j) == tj) { pq = px; q = x; }
+        }
+        if (q < 0) break;
+        if (q != s.c1[j]) statFlipExtra++;
+        mv(t, 2 * pq + 1);
+    }
+    if (s.disp != T) {
+        cerr << "anchor policy failed" << endl;
+    }
+    cur = s;
+    return ops;
+}
+
+// ---- MODE=2 / PLAN=1: 範囲塗りの計画 (06) ----
+// 状態の分類: home = 区間にいるアンカー / painted = 区間から出したステンシル (主・範囲塗り) / floated = 区間より上へ浮かせた単セル
+// 範囲塗り: ステンシル k を「ランク θ の区間の最上位の直上」へ差し込む → k は supp(k) ∩ rank[θ, rp] のうち、
+//   差し込み位置より上の紙に覆われていない窓 V で見える。V の窓ごとの損益:
+//   誤り&一致 +1 (反転 1 手の節約) / 一致しない窓は、最上位が単セル (純単セル窓) なら差し込む前に正しい色の単セルを
+//   差し込み位置の上へ浮かせて守る (−MISW、誤り窓なら反転も要るが元々 1 手なので差 −1) / それ以外は不可。
+//   各 k について θ を深い側から走査して最良を取り (区間の DP)、正味 = 値 − 露出 − 1 − REM が最大のものを貪欲に採用。
+// PHASEA=1: 主ステンシル M を塗る前にも範囲塗りを行う (M に覆われる駐車窓のステンシルも使える。M の駐車窓は覆わない制約)
+// LAZY=1: 塗り済みの紙は、M に覆われない窓で誤りを出すときだけ外す
+static const double PLAN_DEFAULT_L2TH = -0.5;
+int GROUP;
+int PLAN, PHASEA, L2MAX, LAZY, FLOATON, REPOS;
+double MISW, REPTH, L2THB, LAW;
+int REINSCOV; double REINSC, REINSU, REINSU2; double TBV, TBW; int PAIR, PAIRN; double PAIRTH; bool DBG_TRACE = false, DBG_3 = false;
+long long statPair = 0, statFlipPure = 0, statFlipDeep = 0, statFixPure = 0, statFixDeep = 0;
+int LA;
+bool floated[K];
+int winOfRank[N];
+bool pureSingle[N];
+int otherSingle[K];
+long long statFloat = 0, statL2A = 0, statL2B = 0, statMainSkip = 0, statMainHidden = 0, statMainLast = 0, statFail = 0;
+long long statRepos = 0, statReposGain = 0, statLbHit = 0, statLbLoss = 0; double statLbLossV = 0; int DBGLB = 0;
+
+vector<pair<int, int>> solvePlan(u64 T, int b) {
+    State s = cur;
+    fullCalc(s, T);
+    vector<pair<int, int>> ops;
+    auto mv = [&](int k, int np2) {
+        int d = (np2 + 1) / 2 - (2 * s.pos[k] < np2 ? 1 : 0);
+        if (d == s.pos[k]) return;
+        applyMove(s, k, np2, T);
+        ops.push_back({k, d});
+    };
+    u64 covM = 0;
+    int pM = -1;
+    auto isHome = [&](int x) { return anchorWin[x] >= 0 && !painted[x] && !floated[x]; };
+    vector<int> anc;
+    auto anchorsAt = [&](int p, vector<int>& out) {
+        out.clear();
+        for (uint8_t x : column_[p]) if (anchorWin[x] == p && isHome(x)) out.push_back(x);
+        sort(out.begin(), out.end(), [&](int a, int c) { return s.pos[a] < s.pos[c]; });
+    };
+    auto reinsert = [&](int k) {
+        int p = anchorWin[k];
+        anchorsAt(p, anc);
+        if (anc.empty()) { mv(k, BOTTOM2); painted[k] = false; return; }  // 起きないはず
+        int tp = (T >> p) & 1;
+        int best = -1; double bsc = 1e9;
+        int L = (int)anc.size();
+        for (int i = 0; i <= L; i++) {
+            int np2 = (i == 0) ? 2 * s.pos[anc[0]] - 1 : 2 * s.pos[anc[i - 1]] + 1;
+            if (np2 <= 2 * s.pos[k]) continue;
+            int t, u;
+            afterMoveAt(s, k, np2, p, t, u);
+            bool cvp = REINSCOV && (covM >> p & 1);
+            double sc = (colorAt(t, p) != tp ? (cvp ? 0.0 : 1.0) : 0.0) + (u != 255 && colorAt(u, p) == colorAt(t, p) ? (cvp ? REINSU : REINSU2) : 0.0) + i * (cvp ? REINSC : REINS);
+            if (sc < bsc) { bsc = sc; best = np2; }
+        }
+        if (best < 0) best = 2 * s.pos[anc.back()] + 1;
+        mv(k, best);
+        painted[k] = false;
+        statRemove++;
+    };
+    // 0. 主ステンシル
+    int M = -1; bool Mpainted = false;
+    for (int k : matchList[b]) {
+        if (painted[k]) {
+            if (topMask(s, k)) { M = k; Mpainted = true; break; }
+            statMainHidden++;
+        } else if (M < 0 && anchorWin[k] >= 0 && (supp[k] >> anchorWin[k] & 1)) M = k;
+    }
+    covM = 0;
+    pM = -1;
+    if (M >= 0) {
+        covM = supp[M];
+        if (!Mpainted) pM = anchorWin[M];
+    }
+    bool Mexpose = (M >= 0 && !Mpainted);
+    // 塗り済みの紙 f を外す代わりに、範囲塗りの位置 (ランク θ の区間の直上) へ移す。
+    // 移した後に f が見える窓は (M に覆われる窓を除き) 全て一致、他の塗り済みの紙が誤りを出さない、M の駐車窓を覆わない。
+    // 区間へ戻す場合と比べて、誤り窓の減少 − REM > REPTH なら採用
+    auto evalMoveBad = [&](int f, int np2, int& nbad, bool& ok) {
+        nbad = 0; ok = true;
+        u64 m = supp[f];
+        while (m) {
+            int j = __builtin_ctzll(m); m &= m - 1;
+            int t, u;
+            afterMoveAt(s, f, np2, j, t, u);
+            if (Mexpose && j == pM && t != M && !isHome(t)) { ok = false; return; }
+            if (covM >> j & 1) continue;
+            bool wrong = colorAt(t, j) != (int)((T >> j) & 1);
+            if (wrong) {
+                if (painted[t]) { ok = false; return; }
+                nbad++;
+            }
+        }
+    };
+    auto tryRepos = [&](int f) -> bool {
+        int p = anchorWin[f];
+        if (p < 0) return false;
+        // 区間へ戻す場合の位置 (reinsert と同じ規則) と誤り窓数
+        anchorsAt(p, anc);
+        if (anc.empty()) return false;
+        int homeNp2 = -1;
+        {
+            int tp = (T >> p) & 1; double bsc = 1e9; int L = (int)anc.size();
+            for (int i = 0; i <= L; i++) {
+                int np2 = (i == 0) ? 2 * s.pos[anc[0]] - 1 : 2 * s.pos[anc[i - 1]] + 1;
+                if (np2 <= 2 * s.pos[f]) continue;
+                int t, u;
+                afterMoveAt(s, f, np2, p, t, u);
+                double sc = (colorAt(t, p) != tp ? 1.0 : 0.0) + (u != 255 && colorAt(u, p) == colorAt(t, p) ? 0.6 : 0.0) + i * REINS;
+                if (sc < bsc) { bsc = sc; homeNp2 = np2; }
+            }
+            if (homeNp2 < 0) homeNp2 = 2 * s.pos[anc.back()] + 1;
+        }
+        int hb; bool hok;
+        evalMoveBad(f, homeNp2, hb, hok);
+        if (!hok) hb += 2;
+        // 区間の最上位
+        int regTop[N + 1];
+        for (int r = 0; r <= N; r++) regTop[r] = 1000;
+        for (int x = 0; x < K; x++) {
+            if (!isHome(x) || !supp[x]) continue;
+            int r = rankOfWin[anchorWin[x]];
+            regTop[r] = min(regTop[r], (int)s.pos[x]);
+        }
+        for (int r = N - 1; r >= 0; r--) regTop[r] = min(regTop[r], regTop[r + 1]);
+        int rp = rankOfWin[p];
+        double best = REPTH; int bnp = -1;
+        for (int th = rp - 1; th >= 0; th--) {
+            if (regTop[th] >= 1000) continue;
+            int q = s.ord[regTop[th]];
+            if (q == f) continue;
+            int np2 = 2 * regTop[th] - 1;
+            int nb; bool ok;
+            evalMoveBad(f, np2, nb, ok);
+            if (!ok) continue;
+            double v = (hb - nb) - REM;
+            if (v > best) { best = v; bnp = np2; }
+        }
+        if (bnp < 0) return false;
+        mv(f, bnp);
+        statRepos++;
+        statReposGain += (long long)(best + REM);
+        return true;
+    };
+    // 1. 外す: M に覆われない窓で誤りを出している塗り済みの紙 / M の駐車窓を覆う紙
+    for (int guard = 0; guard < 300; guard++) {
+        int found = -1;
+        u64 bad = (s.disp ^ T) & (LAZY ? ~covM : ~0ULL);
+        while (bad) {
+            int j = __builtin_ctzll(bad); bad &= bad - 1;
+            int t = s.c0[j];
+            if (painted[t] && t != M) { found = t; break; }
+        }
+        if (found < 0 && Mexpose) {
+            int t = s.c0[pM];
+            if (t != M && !isHome(t)) found = t;
+        }
+        if (found < 0) break;
+        if (painted[found]) {
+            if (REPOS && tryRepos(found)) continue;
+            reinsert(found);
+        }
+        else { mv(found, 2 * s.pos[M] + 1); floated[found] = false; }  // M の駐車窓を覆う浮いた単セル: M の直下 (区間) へ
+    }
+    // 主ステンシルを使うか (外した後で判定)
+    if (M >= 0) {
+        bool use = true;
+        if (Mpainted) {
+            int gain = __builtin_popcountll((s.disp ^ T) & supp[M]);
+            if (s.pos[M] == 0 || gain - 1 <= NETTH) use = false;
+        } else {
+            anchorsAt(pM, anc);
+            if ((int)anc.size() <= 1) { statMainLast++; use = false; }
+            else {
+                int blockers = 0;
+                for (int x : anc) { if (x == M) break; blockers++; }
+                int gain = __builtin_popcountll((s.disp ^ T) & supp[M]);
+                if (gain - blockers - 1 - REM <= NETTH) use = false;
+            }
+        }
+        if (!use) { statMainSkip++; M = -1; pM = -1; covM = 0; Mexpose = false; }
+    }
+    // 範囲塗りの貪欲 (LA>0: 上位 LA 候補について 1 手先の最良を足して選ぶ)
+    struct RCand { double net; int k, th; };
+    int regTop[N + 1];
+    static int tauOfPos[K];
+    auto prepRegions = [&]() {
+        for (int r = 0; r <= N; r++) regTop[r] = 1000;
+        for (int x = 0; x < K; x++) {
+            if (!isHome(x) || !supp[x]) continue;
+            int r = rankOfWin[anchorWin[x]];
+            regTop[r] = min(regTop[r], (int)s.pos[x]);
+        }
+        for (int r = N - 1; r >= 0; r--) regTop[r] = min(regTop[r], regTop[r + 1]);
+        int th = -1;
+        for (int ps = 0; ps < K; ps++) {
+            while (th + 1 < N && regTop[th + 1] <= ps) th++;
+            tauOfPos[ps] = th;
+        }
+    };
+    // 窓 j (最上位 t0) を、差し込む紙より上へ単セルを浮かせて守れるか。good: 今一致している
+    auto canFloat = [&](int j, int t0, bool good, int k) -> bool {
+        if (anchorWin[t0] != j || painted[t0] || anchorWin[k] == j) return false;
+        int r = good ? t0 : (int)s.c1[j];
+        if (r == 255 || !isS[r] || anchorWin[r] != j || painted[r]) return false;
+        if (!good && colorAt(r, j) != (int)((T >> j) & 1)) return false;
+        if (FLOATON == 1) return pureSingle[j] && isHome(good ? otherSingle[t0] : r);
+        // r を浮かせた後も home アンカーが残ること
+        int nh = 0;
+        for (uint8_t x : column_[j]) if (x != r && anchorWin[x] == j && (isHome(x) || (!good && x == t0 && !painted[x]))) nh++;
+        return nh > 0;
+    };
+    // 候補 k 1 枚の評価。freeMask: 後で覆われるとみなす窓 (covM に加えて)、lb0: θ の下限、avoid2: 覆ってはいけない窓
+    // 戻り値: 正味 (不可なら -1e18)、bth に最良の θ
+    static double bval[N];
+    static bool binf[N];
+    u64 badNowE = 0;
+    auto evalOne = [&](int k, bool phaseA, u64 freeMask, int lb0, int avoid2, double cut, int& bth) -> double {
+        const double NG = -1e18;
+        if (isS[k] || !supp[k] || anchorWin[k] < 0 || k == M) return NG;
+        if (painted[k]) return NG;
+        int p = anchorWin[k], rp = rankOfWin[p];
+        if (phaseA && p == pM) return NG;
+        int t0p = s.c0[p];
+        if (t0p != k && !isHome(t0p)) return NG;
+        u64 cov = covM | freeMask;
+        int ub = __builtin_popcountll(badNowE & supp[k] & ~cov);
+        if (ub - 1 - REM <= cut) return NG;
+        anchorsAt(p, anc);
+        if ((int)anc.size() <= 1) return NG;
+        int blockers = 0;
+        for (int x : anc) { if (x == k) break; blockers++; }
+        if (ub - blockers - 1 - REM <= cut) return NG;
+        int lb = lb0;
+        if (phaseA && (supp[k] >> pM & 1)) lb = max(lb, rankOfWin[pM] + 1);
+        if (avoid2 >= 0 && (supp[k] >> avoid2 & 1)) lb = max(lb, rankOfWin[avoid2] + 1);
+        if (lb >= rp) return NG;
+        for (int r = 0; r <= rp; r++) { bval[r] = 0; binf[r] = false; }
+        u64 m = supp[k] & ~cov;
+        while (m) {
+            int j = __builtin_ctzll(m); m &= m - 1;
+            int t0 = s.c0[j];
+            int e = (t0 == k) ? rp : min(rankOfWin[j], tauOfPos[s.pos[t0]]);
+            if (e < 0) continue;
+            int tj = (T >> j) & 1, kc = colorAt(k, j), cc = colorAt(t0, j);
+            if (kc == tj) bval[e] += (cc != tj);
+            else if (FLOATON && t0 != k && canFloat(j, t0, cc == tj, k)) bval[e] -= MISW;
+            else binf[e] = true;
+        }
+        double v = bval[rp];
+        bool inf = binf[rp];
+        double bestV = -1e9; int bestTh = -1;
+        for (int th = rp - 1; th >= lb; th--) {
+            v += bval[th]; inf = inf || binf[th];
+            if (inf) break;
+            if (v > bestV) { bestV = v; bestTh = th; }
+        }
+        if (bestTh < 0) return NG;
+        bth = bestTh;
+        return bestV - blockers - 1 - REM;
+    };
+    // 候補を評価し、正味が thr を超えるものを上位 topn 個まで out に (正味の降順)
+    auto evalCands = [&](bool phaseA, double thr, int topn, vector<RCand>& out) {
+        out.clear();
+        prepRegions();
+        badNowE = (s.disp ^ T) & ~covM;
+        double cut = thr;  // out が topn 個そろったら、その最小値
+        for (int k = 0; k < K; k++) {
+            int th;
+            double net = evalOne(k, phaseA, 0, 0, -1, cut, th);
+            if (net <= cut) continue;
+            out.push_back({net, k, th});
+            sort(out.begin(), out.end(), [](const RCand& a, const RCand& c) { return a.net > c.net; });
+            if ((int)out.size() > topn) out.pop_back();
+            if ((int)out.size() == topn) cut = max(thr, out.back().net);
+        }
+    };
+    auto applyCand = [&](int bk, int bth, bool phaseA, u64 freeMask = 0) -> bool {
+        prepRegions();
+        int p = anchorWin[bk];
+        vector<int> fl;
+        {
+            u64 m = supp[bk] & ~covM & ~freeMask;
+            while (m) {
+                int j = __builtin_ctzll(m); m &= m - 1;
+                int t0 = s.c0[j];
+                int e = (t0 == bk) ? rankOfWin[p] : min(rankOfWin[j], tauOfPos[s.pos[t0]]);
+                if (e < bth) continue;
+                if (colorAt(bk, j) != (int)((T >> j) & 1)) fl.push_back(j);
+            }
+        }
+        for (int j : fl) {
+            int t0 = s.c0[j];
+            if (colorAt(t0, j) != (int)((T >> j) & 1)) {
+                int q = s.c1[j];
+                mv(t0, 2 * s.pos[q] + 1);
+                floated[t0] = floated[q];
+            }
+        }
+        vector<int> U;
+        for (int j : fl) U.push_back(s.c0[j]);
+        int qins = -1, pq = 1000;
+        for (int x = 0; x < K; x++) {
+            if (!isHome(x) || !supp[x] || rankOfWin[anchorWin[x]] < bth) continue;
+            if (find(U.begin(), U.end(), x) != U.end()) continue;
+            if (s.pos[x] < pq) { pq = s.pos[x]; qins = x; }
+        }
+        if (qins < 0) return false;  // 起きないはず
+        for (int u : U) { mv(u, 2 * s.pos[qins] - 1); floated[u] = true; statFloat++; }
+        int last = bk;
+        for (int g2 = 0; g2 < 64 && s.c0[p] != bk; g2++) {
+            int t = s.c0[p];
+            mv(t, 2 * s.pos[last] + 1);
+            last = t;
+            statL2Exp++;
+        }
+        u64 before = s.disp ^ T;
+        mv(bk, 2 * s.pos[qins] - 1);
+        painted[bk] = true;
+        if (phaseA) statL2A++; else statL2B++;
+        statL2++;
+        statL2Gain += __builtin_popcountll(before & ~(s.disp ^ T) & ~covM);
+        {
+            u64 fx = before & ~(s.disp ^ T) & ~covM & ~freeMask;
+            while (fx) { int j = __builtin_ctzll(fx); fx &= fx - 1; if (pureSingle[j]) statFixPure++; else statFixDeep++; }
+        }
+        return true;
+    };
+    vector<RCand> cands, cands2;
+    double bestTotG = -1e18;
+    auto rangeLoop = [&](bool phaseA) {
+        double thr = phaseA ? L2TH : L2THB;
+        for (int it = 0; it < L2MAX; it++) {
+            evalCands(phaseA, thr, max(LA > 0 ? LA : 1, PAIR ? PAIRN : 1), cands);
+            bestTotG = -1e18;
+            if (cands.empty()) break;
+            int pick = 0;
+            if (LA > 1 && cands.size() > 1) {
+                // 1 手先: 状態を退避して適用し、次の最良の正味 (thr 超のみ) を足す
+                State s0 = s;
+                static bool pt0[K], fl0[K];
+                memcpy(pt0, painted, sizeof(painted)); memcpy(fl0, floated, sizeof(floated));
+                size_t nops = ops.size();
+                long long st[5] = {statFloat, statL2Exp, statL2A, statL2B, statL2Gain};
+                long long st2 = statL2;
+                double bestTot = -1e18;
+                bestTotG = -1e18;
+                for (int i = 0; i < (int)cands.size(); i++) {
+                    applyCand(cands[i].k, cands[i].th, phaseA);
+                    evalCands(phaseA, thr, 1, cands2);
+                    double tot = cands[i].net + (cands2.empty() ? 0.0 : LAW * (cands2[0].net - thr));
+                    if (tot > bestTot + 1e-9) { bestTot = tot; pick = i; }
+                    bestTotG = bestTot;
+                    s = s0; memcpy(painted, pt0, sizeof(painted)); memcpy(floated, fl0, sizeof(floated));
+                    ops.resize(nops);
+                    statFloat = st[0]; statL2Exp = st[1]; statL2A = st[2]; statL2B = st[3]; statL2Gain = st[4]; statL2 = st2;
+                }
+            }
+            if (bestTotG < -1e17) bestTotG = cands[0].net;
+            if (PAIR && phaseA && LA > 1) {
+                // 連鎖: k1 を先に深く差し込み、その不一致窓と駐車窓を後から浅く差し込む k2 が覆う組
+                prepRegions();
+                badNowE = (s.disp ^ T) & ~covM;
+                double bestPair = bestTotG + PAIRTH; int pk1 = -1, pth1 = -1, pk2 = -1, pth2 = -1;
+                for (int i = 0; i < (int)cands.size() && i < PAIRN; i++) {
+                    int k2 = cands[i].k, th2 = cands[i].th, p2 = anchorWin[k2], rp2 = rankOfWin[p2];
+                    u64 fm = 0;
+                    for (int r = th2; r <= rp2; r++) { int j = winOfRank[r]; if (supp[k2] >> j & 1) fm |= 1ULL << j; }
+                    for (int k1 = 0; k1 < K; k1++) {
+                        if (k1 == k2 || anchorWin[k1] == p2) continue;
+                        int th1;
+                        double n1 = evalOne(k1, phaseA, fm, th2 + 1, p2, thr, th1);
+                        if (n1 <= thr) continue;
+                        double tot = n1 + cands[i].net - thr;
+                        if (tot > bestPair) { bestPair = tot; pk1 = k1; pth1 = th1; pk2 = k2; pth2 = th2; }
+                    }
+                }
+                if (pk1 >= 0) {
+                    u64 fm = 0;
+                    int rp2 = rankOfWin[anchorWin[pk2]];
+                    for (int r = pth2; r <= rp2; r++) { int j = winOfRank[r]; if (supp[pk2] >> j & 1) fm |= 1ULL << j; }
+                    if (!applyCand(pk1, pth1, phaseA, fm)) break;
+                    if (!applyCand(pk2, pth2, phaseA)) break;
+                    statPair++;
+                    it++;
+                    continue;
+                }
+            }
+            if (!applyCand(cands[pick].k, cands[pick].th, phaseA)) break;
+        }
+    };
+    long long l2g0 = statL2Gain, l2n0 = statL2;
+    size_t opsRem = ops.size();
+    int badAfterRem = __builtin_popcountll((s.disp ^ T) & ~covM);
+    if (PHASEA && Mexpose) rangeLoop(true);
+    size_t opsA = ops.size();
+    // 2. 主ステンシルを塗る
+    if (M >= 0) {
+        if (!Mpainted) {
+            int last = M;
+            for (int g2 = 0; g2 < 64 && s.c0[pM] != M; g2++) {
+                int t = s.c0[pM];
+                mv(t, 2 * s.pos[last] + 1);
+                last = t;
+                statExpose++;
+            }
+        }
+        statGain += (long long)__builtin_popcountll((s.disp ^ T) & supp[M]);
+        mv(M, -1);
+        painted[M] = true;
+        statUses++;
+    }
+    size_t opsMain = ops.size();
+    rangeLoop(false);
+    size_t opsB = ops.size();
+    int badBeforeFlip = __builtin_popcountll(s.disp ^ T);
+    // 3. 反転
+    static int GENFLIP = (int)envd("AHC_GENFLIP", 0);
+    u64 skipMask = 0;
+    for (int guard = 0; guard < 400; guard++) {
+        u64 bad = (s.disp ^ T) & ~skipMask;
+        if (!bad) break;
+        int j = __builtin_ctzll(bad);
+        int t = s.c0[j];
+        if (painted[t]) { reinsert(t); continue; }
+        int tj = (T >> j) & 1;
+        int q = -1, pq = 1000;
+        for (uint8_t x : column_[j]) {
+            if (anchorWin[x] != j || painted[x]) continue;
+            int px = s.pos[x];
+            if (px > s.pos[t] && px < pq && colorAt(x, j) == tj) { pq = px; q = x; }
+        }
+        if (q < 0 && GENFLIP && anchorWin[t] != j) {
+            // 空き rank の窓: t の区間 (t の駐車窓) の中で j の色が正しい紙の下へ t を移す。区間の他の窓への影響は最小のものを選ぶ
+            int at = anchorWin[t]; int bestBad = 1000;
+            for (uint8_t x : column_[j]) {
+                if (anchorWin[x] != at || painted[x]) continue;
+                int px = s.pos[x];
+                if (px <= s.pos[t] || colorAt(x, j) != tj) continue;
+                // x が新しい最上位になったときの、t の区間が見せる窓での誤り (近似: x と t の色の違う窓のうち T と合わない数)
+                u64 seen = supp[t] & ~(s.disp ^ T) ; (void)seen;
+                int nb = __builtin_popcountll(((colr[x] ^ T) & supp[x]) & (supp[t]) & ~((u64)1 << j) & ~covM);
+                if (nb < bestBad || (nb == bestBad && px < pq)) { bestBad = nb; pq = px; q = x; }
+            }
+        }
+        if (q < 0) { if (GENFLIP) { skipMask |= 1ULL << j; continue; } break; }
+        if (q != s.c1[j]) statFlipExtra++;
+        mv(t, 2 * pq + 1);
+        floated[t] = floated[q];
+        if (pureSingle[j]) statFlipPure++; else statFlipDeep++;
+    }
+    if (s.disp != T) {
+        statFail++;
+        cerr << "plan policy failed" << endl;
+    }
+    if (DBG_TRACE) {
+        int nvisF = 0;
+        for (int k = 0; k < K; k++) if (painted[k]) nvisF++;
+        cerr << "TR rem=" << opsRem << " badAfterRem=" << badAfterRem << " A=" << (opsA - opsRem) << " main=" << (opsMain - opsA)
+             << " B=" << (opsB - opsMain) << " badBeforeFlip=" << badBeforeFlip << " flips=" << (ops.size() - opsB)
+             << " tot=" << ops.size() << " cov=" << __builtin_popcountll(covM) << " painted=" << nvisF << endl;
+    }
+    if (DBG_3 && M >= 0 && Mexpose) {
+        int nfree = 0;
+        for (int k = 0; k < K; k++) if (!isS[k] && supp[k] && anchorWin[k] >= 0 && k != M && (covM >> anchorWin[k] & 1)) nfree++;
+        cerr << "DBG3 " << rankOfWin[pM] << " " << nfree << " " << (statL2Gain - l2g0) << " " << (statL2 - l2n0) << " " << ops.size() << " " << __builtin_popcountll(covM) << endl;
+    }
+    cur = s;
+    return ops;
+}
+
+// ===================== 07: 4 目標 3 枚グループ =====================
+// グループ (t1,t2,t3,t4) に紙 X(t1 の色), Y(t2 の色), Z(t3 の色) の 3 枚。t1=X, t2=Y, t3=Z∘X, t4=Z∘Y。
+// 浅い窓 (rank < GS) には駐車窓がなく、どの目標でも主の紙 (X か Y) が正しく覆う → 単セル不要。
+// 窓ごと・グループごとに X/Y/Z がその窓を持つか (x,y,z) を選ぶ (表 cellC)。確定誤り (上の紙が誤色) は不可。
+// 未被覆の窓は区間の反転で直す (期待 0.5 手)。深い rank はすべて両色の紙を駐車させる (E=0)。
+// 2 枚の目標 (t3: X の上に Z, t4: Y の上に Z) は「下を先に塗っても上の駐車窓が下に覆われない」か
+// 「上を先に塗っても下の駐車窓が上に覆われない」のどちらかを満たす (制約 extra)。
+namespace G7 {
+float UNC = 0.5f; const float INFC = 1000.0f, INFSH = 100000.0f;  // 浅い窓の矛盾は確定誤りより重くする (入れ替えで移らないように)
+float cellC[1 << 14]; uint8_t cellM[1 << 14];
+inline int cidx(int pat, int av, int fo, int sh, int fb) { return pat | (av << 4) | (fo << 7) | (sh << 10) | (fb << 11); }
+void buildTable() {
+    for (int idx = 0; idx < (1 << 14); idx++) {
+        int pat = idx & 15, av = (idx >> 4) & 7, fo = (idx >> 7) & 7, sh = (idx >> 10) & 1, fb = (idx >> 11) & 7;
+        int c1 = pat & 1, c2 = pat >> 1 & 1, c3 = pat >> 2 & 1, c4 = pat >> 3 & 1;
+        float best = sh ? INFSH : INFC; int bm = 0;
+        for (int m = 0; m < 8; m++) {
+            if ((m & ~av) || (fo & ~m) || (m & fb)) continue;
+            int x = m & 1, y = m >> 1 & 1, z = m >> 2 & 1;
+            float e1 = x ? 0 : UNC, e2 = y ? 0 : UNC, e3, e4;
+            if (z) e3 = 0; else if (x) e3 = (c1 == c3) ? 0 : INFC; else e3 = UNC;
+            if (z) e4 = (c3 == c4) ? 0 : INFC; else if (y) e4 = (c2 == c4) ? 0 : INFC; else e4 = UNC;
+            float c = e1 + e2 + e3 + e4;
+            if (c > INFC) c = INFC;
+            if (sh && c > 0) c = INFSH;
+            if (c < best) { best = c; bm = m; }
+        }
+        cellC[idx] = best; cellM[idx] = (uint8_t)bm;
+    }
+}
+int GS = 12;
+vector<array<int, 4>> grp;          // (t1,t2,t3,t4)
+vector<vector<int>> mainList;       // 目標 → 物理番号 [下, 上] または [1 枚]
+int roleOf[256], groupOf[256];
+double deskFlips = 0, deskExpo = 0; int deskMissing = 0, deskInf = 0, deskShErr = 0;
+}
+
+chrono::steady_clock::time_point PROG_T0 = chrono::steady_clock::now();  // main の先頭で取り直す
+struct XR64 {
+    u64 x;
+    explicit XR64(u64 s) : x(s * 0x9E3779B97F4A7C15ULL + 0x1234567ULL) {}
+    inline u64 next() { x ^= x << 13; x ^= x >> 7; x ^= x << 17; return x; }
+    inline unsigned u32() { return (unsigned)(next() >> 32); }
+    inline double d01() { return (next() >> 11) * (1.0 / 9007199254740992.0); }
+};
+
+vector<PaperDef> designGroup() {
+    using namespace G7;
+    auto G7T0 = chrono::steady_clock::now();
+    UNC = (float)envd("AHC_UNC", 0.5);
+    buildTable();
+    const int G = P_ / 4;
+    GS = (int)envd("AHC_GS", 14);
+    XR64 rg((u64)envd("AHC_SASEED", 2024));
+    // ---------- 1) 組分け: 深い窓のパターンコスト (全紙が使えるとき) + 浅い窓の不可能に重い罰則 ----------
+    float pcD[16], pcS[16];
+    for (int p = 0; p < 16; p++) { pcD[p] = cellC[cidx(p, 7, 0, 0, 0)]; pcS[p] = cellC[cidx(p, 7, 3, 1, 0)] > 0 ? 1.0f : 0.0f; }
+    const double WSH = envd("AHC_WSH", 50);
+    u64 SH = 0;
+    {
+        vector<int> pm(N); iota(pm.begin(), pm.end(), 0);
+        for (int i = N - 1; i > 0; i--) swap(pm[i], pm[rg.u32() % (i + 1)]);
+        for (int i = 0; i < GS; i++) SH |= 1ULL << pm[i];
+    }
+    grp.assign(G, {0, 0, 0, 0});
+    {
+        vector<int> pm(P_); iota(pm.begin(), pm.end(), 0);
+        for (int i = P_ - 1; i > 0; i--) swap(pm[i], pm[rg.u32() % (i + 1)]);
+        for (int g = 0; g < G; g++) for (int r = 0; r < 4; r++) grp[g][r] = pm[4 * g + r];
+    }
+    // パターン p の窓集合を部分積で作る (a1,a2 → a3 → a4)
+    auto gcost1 = [&](int t1, int t2, int t3, int t4) {
+        u64 a1 = tgt[t1], a2 = tgt[t2], a3 = tgt[t3], a4 = tgt[t4];
+        u64 m12[4] = {~a1 & ~a2, a1 & ~a2, ~a1 & a2, a1 & a2};
+        double c = 0;
+        u64 nSH = ~SH;
+        for (int q = 0; q < 4; q++) {
+            u64 m0 = m12[q] & ~a3, m1 = m12[q] & a3;
+            u64 mm[4] = {m0 & ~a4, m1 & ~a4, m0 & a4, m1 & a4};  // p = q | (c3<<2) | (c4<<3)
+            for (int r = 0; r < 4; r++) {
+                int p = q | ((r & 1) << 2) | ((r >> 1) << 3);
+                if (pcD[p] != 0) c += pcD[p] * __builtin_popcountll(mm[r] & nSH);
+                if (pcS[p] != 0) c += WSH * __builtin_popcountll(mm[r] & SH);
+            }
+        }
+        return c;
+    };
+    // 閉じた形: 表示できないパターンは 6 通り。inf1 = (c1≠c3 かつ c4≠c3): c2==c1 なら 1、違えば 2 / inf2 = (c1=c2=c3≠c4): 1
+    auto gcostF = [&](int t1, int t2, int t3, int t4) {
+        u64 a1 = tgt[t1], a2 = tgt[t2], a3 = tgt[t3], a4 = tgt[t4];
+        u64 d13 = a1 ^ a3, d34 = a3 ^ a4, e12 = ~(a1 ^ a2);
+        u64 inf1 = d13 & d34, inf2 = ~d13 & e12 & d34;
+        u64 nSH = ~SH;
+        return (double)(__builtin_popcountll(inf1 & e12 & nSH) + 2 * __builtin_popcountll(inf1 & ~e12 & nSH) + __builtin_popcountll(inf2 & nSH))
+             + WSH * __builtin_popcountll((inf1 | inf2) & SH);
+    };
+    {
+        // 表の版との一致を確認 (UNC=0.5 のときだけ一致する)
+        if (UNC == 0.5f) for (int i = 0; i < 50; i++) {
+            int t1 = rg.u32() % P_, t2 = rg.u32() % P_, t3 = rg.u32() % P_, t4 = rg.u32() % P_;
+            if (fabs(gcostF(t1, t2, t3, t4) - gcost1(t1, t2, t3, t4)) > 1e-6) { cerr << "G7 gcostF mismatch " << gcostF(t1, t2, t3, t4) << " " << gcost1(t1, t2, t3, t4) << endl; break; }
+        }
+    }
+    bool FASTG = UNC == 0.5f && envd("AHC_FASTG", 1) != 0;
+    auto gcost = [&](const array<int, 4>& x) {
+        if (FASTG) return min(gcostF(x[0], x[1], x[2], x[3]), gcostF(x[1], x[0], x[2], x[3]));
+        return min(gcost1(x[0], x[1], x[2], x[3]), gcost1(x[1], x[0], x[2], x[3]));
+    };
+    vector<double> gc(G);
+    double tot = 0;
+    for (int g = 0; g < G; g++) { gc[g] = gcost(grp[g]); tot += gc[g]; }
+    long long IT1 = (long long)envd("AHC_GIT", 10000000);
+    double T0g = envd("AHC_GT0", 4.0), T1g = envd("AHC_GT1", 0.02);
+    int SHSW = (int)envd("AHC_SHSW", 16);  // /1024: 浅い窓集合の入れ替え
+    double T = T0g;
+    static float logU[4096];
+    for (int i = 0; i < 4096; i++) logU[i] = (float)-log((i + 0.5) / 4096.0);
+    for (long long it = 0; it < IT1; it++) {
+        if ((it & 255) == 0) T = T0g * pow(T1g / T0g, (double)it / IT1);
+        if (GS > 0 && GS < N && (int)(rg.u32() & 1023) < SHSW) {
+            int i = rg.u32() % N, j = rg.u32() % N;
+            if (((SH >> i) & 1) == ((SH >> j) & 1)) continue;
+            u64 old = SH; SH ^= (1ULL << i) | (1ULL << j);
+            double nt = 0;
+            static double ng[64];
+            for (int x = 0; x < G; x++) { ng[x] = gcost(grp[x]); nt += ng[x]; }
+            if (nt <= tot || exp((tot - nt) / T) > rg.d01()) { tot = nt; for (int x = 0; x < G; x++) gc[x] = ng[x]; } else SH = old;
+            continue;
+        }
+        int a = rg.u32() % G, b2 = rg.u32() % G, r = rg.u32() % 4, q = rg.u32() % 4;
+        if (a == b2 && r == q) continue;
+        swap(grp[a][r], grp[b2][q]);
+        double na = gcost(grp[a]), nb = a == b2 ? na : gcost(grp[b2]);
+        double d = na + (a == b2 ? 0 : nb) - gc[a] - (a == b2 ? 0 : gc[b2]);
+        if (d <= 0 || d < T * logU[rg.u32() & 4095]) { gc[a] = na; if (a != b2) gc[b2] = nb; tot += d; }
+        else swap(grp[a][r], grp[b2][q]);
+    }
+    for (int g = 0; g < G; g++) if (gcost1(grp[g][1], grp[g][0], grp[g][2], grp[g][3]) < gcost1(grp[g][0], grp[g][1], grp[g][2], grp[g][3])) swap(grp[g][0], grp[g][1]);
+    // 修復: 浅い窓で表示できないグループ (t3 か t4 が X/Y/Z の組で作れない) を目標の入れ替え 1〜2 回で解消する
+    {
+        auto shOK = [&](int g) {
+            u64 a1 = tgt[grp[g][0]], a2 = tgt[grp[g][1]], a3 = tgt[grp[g][2]], a4 = tgt[grp[g][3]];
+            u64 d13 = a1 ^ a3, d34 = a3 ^ a4;
+            return (((d13 & d34) | (~d13 & ~(a1 ^ a2) & d34)) & SH) == 0;
+        };
+        int nrep = 0;
+        for (int guard = 0; guard < 64; guard++) {
+            int bad = -1;
+            for (int g = 0; g < G; g++) if (!shOK(g)) { bad = g; break; }
+            if (bad < 0) break;
+            bool done = false;
+            // 1 回の入れ替え
+            double bestd = 1e18; int b1 = -1, b2 = -1, b3 = -1;
+            for (int ra = 0; ra < 4; ra++) for (int gb = 0; gb < G; gb++) for (int rb = 0; rb < 4; rb++) {
+                if (gb == bad && rb <= ra) continue;
+                swap(grp[bad][ra], grp[gb][rb]);
+                if (shOK(bad) && shOK(gb)) {
+                    double d = gcost(grp[bad]) + (gb != bad ? gcost(grp[gb]) : 0) - gc[bad] - (gb != bad ? gc[gb] : 0);
+                    if (d < bestd) { bestd = d; b1 = ra; b2 = gb; b3 = rb; }
+                }
+                swap(grp[bad][ra], grp[gb][rb]);
+            }
+            if (b1 >= 0) {
+                swap(grp[bad][b1], grp[b2][b3]);
+                done = true;
+            } else {
+                // 2 回: bad を直す入れ替えで壊れた gb を、別の入れ替えで直す
+                for (int ra = 0; ra < 4 && !done; ra++) for (int gb = 0; gb < G && !done; gb++) for (int rb = 0; rb < 4 && !done; rb++) {
+                    if (gb == bad) continue;
+                    swap(grp[bad][ra], grp[gb][rb]);
+                    if (shOK(bad)) {
+                        for (int rx = 0; rx < 4 && !done; rx++) for (int gc2 = 0; gc2 < G && !done; gc2++) for (int rc = 0; rc < 4 && !done; rc++) {
+                            if (gc2 == bad || gc2 == gb) continue;
+                            swap(grp[gb][rx], grp[gc2][rc]);
+                            if (shOK(gb) && shOK(gc2)) done = true;
+                            else swap(grp[gb][rx], grp[gc2][rc]);
+                        }
+                    }
+                    if (!done) swap(grp[bad][ra], grp[gb][rb]);
+                }
+            }
+            if (!done) break;
+            nrep++;
+            tot = 0;
+            for (int g = 0; g < G; g++) { gc[g] = gcost(grp[g]); tot += gc[g]; }
+        }
+        int nbad = 0;
+        for (int g = 0; g < G; g++) nbad += !shOK(g);
+        // それでも残るなら、矛盾の出ている浅い窓を深い側へ移す (GS を減らす)。E=0 のための最後の手段
+        int dropped = 0;
+        while (nbad > 0) {
+            u64 badw = 0;
+            for (int g = 0; g < G; g++) {
+                u64 a1 = tgt[grp[g][0]], a2 = tgt[grp[g][1]], a3 = tgt[grp[g][2]], a4 = tgt[grp[g][3]];
+                u64 d13 = a1 ^ a3, d34 = a3 ^ a4;
+                badw |= ((d13 & d34) | (~d13 & ~(a1 ^ a2) & d34)) & SH;
+            }
+            if (!badw) break;
+            int w = __builtin_ctzll(badw);
+            SH &= ~(1ULL << w); GS--; dropped++;
+            nbad = 0;
+            for (int g = 0; g < G; g++) nbad += !shOK(g);
+        }
+        if (getenv("AHC_DBG") || dropped) cerr << "G7 shallow repair: swaps=" << nrep << " dropped=" << dropped << " GS=" << GS << endl;
+    }
+    double tGroupSA = chrono::duration<double>(chrono::steady_clock::now() - G7T0).count();
+    // ---------- 2) 窓の並び (深い窓) + 駐車 rank + 組分けの微調整を同時に焼きなます ----------
+    // 紙 k = 3g + role (0:X 1:Y 2:Z)、rank は [GS, 63]
+    vector<int> wr(N), rw(N);  // rank → 窓, 窓 → rank
+    {
+        int r = 0;
+        for (int w = 0; w < N; w++) if (SH >> w & 1) wr[r++] = w;
+        vector<int> deep;
+        for (int w = 0; w < N; w++) if (!(SH >> w & 1)) deep.push_back(w);
+        for (int i = (int)deep.size() - 1; i > 0; i--) swap(deep[i], deep[rg.u32() % (i + 1)]);
+        for (int w : deep) wr[r++] = w;
+        for (int i = 0; i < N; i++) rw[wr[i]] = i;
+    }
+    // preW[r] = rank ≤ r の窓集合 (窓の入れ替えで更新)
+    vector<u64> preW(N);
+    {
+        u64 m = 0;
+        for (int r = 0; r < N; r++) { m |= 1ULL << wr[r]; preW[r] = m; }
+    }
+    const int NPp = 3 * G;
+    vector<int> rk(NPp);
+    for (int k = 0; k < NPp; k++) rk[k] = GS + (int)(rg.u32() % (N - GS));
+    vector<vector<int>> mem(N);
+    for (int k = 0; k < NPp; k++) mem[rk[k]].push_back(k);
+    vector<array<uint8_t, 64>> patC(G);
+    auto patAt0 = [&](int g, int w) {
+        return (int)((tgt[grp[g][0]] >> w & 1) | ((tgt[grp[g][1]] >> w & 1) << 1) | ((tgt[grp[g][2]] >> w & 1) << 2) | ((tgt[grp[g][3]] >> w & 1) << 3));
+    };
+    auto setPat = [&](int g) { for (int w = 0; w < N; w++) patC[g][w] = (uint8_t)patAt0(g, w); };
+    for (int g = 0; g < G; g++) setPat(g);
+    auto cellOf = [&](int g, int w, int fb) {
+        int r = rw[w];
+        int r0 = rk[3 * g], r1 = rk[3 * g + 1], r2 = rk[3 * g + 2];
+        int av = (r <= r0) | ((r <= r1) << 1) | ((r <= r2) << 2);
+        int fo = (r == r0) | ((r == r1) << 1) | ((r == r2) << 2);
+        int sh = r < GS;
+        if (sh) fo |= 3;
+        return patC[g][w] | (av << 4) | (fo << 7) | (sh << 10) | (fb << 11);
+    };
+    vector<array<float, 64>> cc(G);
+    vector<float> gsum(G, 0), gex(G, 0);
+    // 2 枚目標の制約: t3 は (pZ ∉ supp X) or (pX ∉ supp Z)、t4 は (pZ ∉ supp Y) or (pY ∉ supp Z)
+    // 選択肢 A: 下の紙の pZ を穴にする / B: Z の p下 を穴にする。4 通りの最小の追加コスト
+    auto extraOf = [&](int g, int* bestOpt) {
+        int pX = wr[rk[3 * g]], pY = wr[rk[3 * g + 1]], pZ = wr[rk[3 * g + 2]];
+        float best = 1e9; int bo = 0;
+        for (int opt = 0; opt < 4; opt++) {
+            int ws[4], fbs[4], nw = 0;
+            auto add = [&](int w, int f) {
+                for (int i = 0; i < nw; i++) if (ws[i] == w) { fbs[i] |= f; return; }
+                ws[nw] = w; fbs[nw] = f; nw++;
+            };
+            if (opt & 1) add(pX, 4); else add(pZ, 1);  // t3
+            if (opt & 2) add(pY, 4); else add(pZ, 2);  // t4
+            float d = 0;
+            for (int i = 0; i < nw; i++) d += cellC[cellOf(g, ws[i], fbs[i])] - cc[g][ws[i]];
+            if (d < best) { best = d; bo = opt; }
+        }
+        if (bestOpt) *bestOpt = bo;
+        return best;
+    };
+    auto fullGroup = [&](int g) {
+        float s = 0;
+        for (int w = 0; w < N; w++) { cc[g][w] = cellC[cellOf(g, w, 0)]; s += cc[g][w]; }
+        gsum[g] = s;
+        gex[g] = extraOf(g, nullptr);
+    };
+    for (int g = 0; g < G; g++) fullGroup(g);
+    int cntR[N], hasC[N][2];
+    memset(cntR, 0, sizeof(cntR)); memset(hasC, 0, sizeof(hasC));
+    auto colAtPark = [&](int k) { int g = k / 3, role = k % 3; int t = grp[g][role == 2 ? 2 : role]; return (int)(tgt[t] >> wr[rk[k]] & 1); };
+    for (int k = 0; k < NPp; k++) { cntR[rk[k]]++; hasC[rk[k]][colAtPark(k)]++; }
+    double mwt[N]; { int RCUT = (int)envd("AHC_MRCUT", 0); double LOWF = envd("AHC_MLOW", 1.0); for (int r = 0; r < N; r++) mwt[r] = r < RCUT ? LOWF : 1.0; }
+    double missing = 0;
+    for (int r = GS; r < N; r++) missing += mwt[r] * ((hasC[r][0] == 0) + (hasC[r][1] == 0));
+    double KAP = envd("AHC_GKAPPA", 1.25), WMISS = envd("AHC_WMISS", 30.0);
+    double sumG = 0, expo = 0;
+    for (int g = 0; g < G; g++) sumG += gsum[g] + gex[g];
+    for (int r = 0; r < N; r++) expo += cntR[r] * (cntR[r] - 1);
+    auto objv = [&]() { return sumG + KAP * expo + WMISS * missing; };
+    double curv = objv();
+    // 増分更新の補助: グループの印
+    vector<int> stampG(G, 0); int stampId = 0;
+    vector<int> touched;
+    long long IT2 = (long long)envd("AHC_PIT", 1800000);
+    double T0 = envd("AHC_PT0", 3.0), T1 = envd("AHC_PT1", 0.02);
+    double temp = T0;
+    // 紙 k を rank nr へ (cc/gsum/gex/cnt/has/missing/sumG/expo を更新)
+    auto moveRank = [&](int k, int nr) {
+        int g = k / 3, r0 = rk[k];
+        int c0 = colAtPark(k);
+        sumG -= gsum[g] + gex[g];
+        expo -= cntR[r0] * (cntR[r0] - 1) + (nr != r0 ? cntR[nr] * (cntR[nr] - 1) : 0);
+        missing -= mwt[r0] * ((hasC[r0][0] == 0) + (hasC[r0][1] == 0)) + (nr != r0 ? mwt[nr] * ((hasC[nr][0] == 0) + (hasC[nr][1] == 0)) : 0);
+        cntR[r0]--; hasC[r0][c0]--;
+        for (size_t i = 0; i < mem[r0].size(); i++) if (mem[r0][i] == k) { mem[r0][i] = mem[r0].back(); mem[r0].pop_back(); break; }
+        rk[k] = nr; mem[nr].push_back(k);
+        int c1 = colAtPark(k);
+        cntR[nr]++; hasC[nr][c1]++;
+        expo += cntR[r0] * (cntR[r0] - 1) + (nr != r0 ? cntR[nr] * (cntR[nr] - 1) : 0);
+        missing += mwt[r0] * ((hasC[r0][0] == 0) + (hasC[r0][1] == 0)) + (nr != r0 ? mwt[nr] * ((hasC[nr][0] == 0) + (hasC[nr][1] == 0)) : 0);
+        int lo = min(r0, nr), hi = max(r0, nr);
+        float s = gsum[g];
+        for (int r = lo; r <= hi; r++) { int w = wr[r]; float v = cellC[cellOf(g, w, 0)]; s += v - cc[g][w]; cc[g][w] = v; }
+        gsum[g] = s;
+        gex[g] = extraOf(g, nullptr);
+        sumG += gsum[g] + gex[g];
+    };
+    // 深い rank a<b の窓を入れ替え
+    auto swapWin = [&](int a, int b2) {
+        int wa = wr[a], wb = wr[b2];
+        // 駐車色の更新 (rank a, b の紙)
+        missing -= mwt[a] * ((hasC[a][0] == 0) + (hasC[a][1] == 0)) + mwt[b2] * ((hasC[b2][0] == 0) + (hasC[b2][1] == 0));
+        for (int k : mem[a]) hasC[a][colAtPark(k)]--;
+        for (int k : mem[b2]) hasC[b2][colAtPark(k)]--;
+        swap(wr[a], wr[b2]); rw[wa] = b2; rw[wb] = a;
+        for (int r = a; r < b2; r++) preW[r] = (preW[r] & ~(1ULL << wa)) | (1ULL << wb);
+        for (int k : mem[a]) hasC[a][colAtPark(k)]++;
+        for (int k : mem[b2]) hasC[b2][colAtPark(k)]++;
+        missing += mwt[a] * ((hasC[a][0] == 0) + (hasC[a][1] == 0)) + mwt[b2] * ((hasC[b2][0] == 0) + (hasC[b2][1] == 0));
+        stampId++;
+        touched.clear();
+        for (int r = a; r <= b2; r++) for (int k : mem[r]) { int g = k / 3; if (stampG[g] != stampId) { stampG[g] = stampId; touched.push_back(g); } }
+        for (int g : touched) {
+            float va = cellC[cellOf(g, wa, 0)], vb = cellC[cellOf(g, wb, 0)];
+            float dd = va - cc[g][wa] + vb - cc[g][wb];
+            gsum[g] += dd; sumG += dd;
+            cc[g][wa] = va; cc[g][wb] = vb;
+        }
+        // 制約項は駐車窓のセルだけに依存 → rank a, b に紙を持つグループだけ再計算
+        stampId++;
+        for (int r : {a, b2}) for (int k : mem[r]) {
+            int g = k / 3;
+            if (stampG[g] == stampId) continue;
+            stampG[g] = stampId;
+            sumG -= gex[g]; gex[g] = extraOf(g, nullptr); sumG += gex[g];
+        }
+    };
+    // 2 つの位置 (グループ, 役) の目標を入れ替え
+    auto swapTargets = [&](int ga, int ra, int gb, int rb) {
+        // 影響する紙の駐車色を外す
+        int ks[6], nk = 0;
+        for (int i = 0; i < 3; i++) { ks[nk++] = 3 * ga + i; if (gb != ga) ks[nk++] = 3 * gb + i; }
+        for (int i = 0; i < nk; i++) { int r = rk[ks[i]]; missing -= mwt[r] * ((hasC[r][0] == 0) + (hasC[r][1] == 0)); hasC[r][colAtPark(ks[i])]--; missing += mwt[r] * ((hasC[r][0] == 0) + (hasC[r][1] == 0)); }
+        swap(grp[ga][ra], grp[gb][rb]);
+        setPat(ga); if (gb != ga) setPat(gb);
+        for (int i = 0; i < nk; i++) { int r = rk[ks[i]]; missing -= mwt[r] * ((hasC[r][0] == 0) + (hasC[r][1] == 0)); hasC[r][colAtPark(ks[i])]++; missing += mwt[r] * ((hasC[r][0] == 0) + (hasC[r][1] == 0)); }
+        sumG -= gsum[ga] + gex[ga]; fullGroup(ga); sumG += gsum[ga] + gex[ga];
+        if (gb != ga) { sumG -= gsum[gb] + gex[gb]; fullGroup(gb); sumG += gsum[gb] + gex[gb]; }
+    };
+    // グループ g の全窓のセルコストの和をビット演算で (表と同じ値)。z=1 が可能なら常に最適:
+    //   z=1 (Z が使え c3==c4): 未被覆は X, Y が使えない窓だけ → 0.5(!ax) + 0.5(!ay)
+    //   z=0 (Z の駐車窓でない): x は c1==c3 かつ使えるとき 1 (強制なのに c1≠c3 なら不可)、y も同様。x=0 なら t1,t3 で 1、y=0 なら t2,t4 で 1
+    auto bpCost = [&](int g) -> double {
+        u64 a1 = tgt[grp[g][0]], a2 = tgt[grp[g][1]], a3 = tgt[grp[g][2]], a4 = tgt[grp[g][3]];
+        int rX = rk[3 * g], rY = rk[3 * g + 1], rZ = rk[3 * g + 2];
+        u64 SHm = GS > 0 ? preW[GS - 1] : 0;
+        u64 AX = preW[rX], AY = preW[rY], AZ = preW[rZ];
+        u64 FX = (1ULL << wr[rX]) | SHm, FY = (1ULL << wr[rY]) | SHm, FZ = 1ULL << wr[rZ];
+        u64 e34 = ~(a3 ^ a4), e13 = ~(a1 ^ a3), e24 = ~(a2 ^ a4);
+        u64 Z1 = AZ & e34;
+        u64 XG = AX & e13, YG = AY & e24;
+        u64 Z0v = ~FZ & ~(FX & ~e13) & ~(FY & ~e24);
+        u64 n1 = ~Z1;
+        int t2 = __builtin_popcountll(Z1 & ~AX) + __builtin_popcountll(Z1 & ~AY)
+               + 2 * (__builtin_popcountll(n1 & Z0v & ~XG) + __builtin_popcountll(n1 & Z0v & ~YG));
+        u64 inf = n1 & ~Z0v;
+        u64 shBad = SHm & ((Z1 & (~AX | ~AY)) | (n1 & Z0v & (~XG | ~YG)) | inf);
+        double c = 0.5 * t2 + INFC * __builtin_popcountll(inf & ~SHm);
+        // 浅い窓で正の値: 表では INFSH に置き換わる (その窓の通常分を引いて INFSH を足す)
+        if (shBad) {
+            u64 m = shBad;
+            while (m) {
+                int w = __builtin_ctzll(m); m &= m - 1;
+                double v;
+                if (inf >> w & 1) v = 0;  // 浅い窓の不可能は上の INFC 項に入れていない
+                else if (Z1 >> w & 1) v = 0.5 * (int)(!(AX >> w & 1)) + 0.5 * (int)(!(AY >> w & 1));
+                else v = (int)(!(XG >> w & 1)) + (int)(!(YG >> w & 1));
+                c += INFSH - v;
+            }
+        }
+        return c;
+    };
+    // 制約項 (セルを cc ではなくその場で計算する版。目標を入れ替えた直後の評価用)
+    auto extraFresh = [&](int g) -> double {
+        int pX = wr[rk[3 * g]], pY = wr[rk[3 * g + 1]], pZ = wr[rk[3 * g + 2]];
+        auto cellP = [&](int w, int fb) {
+            int r = rw[w];
+            int r0 = rk[3 * g], r1 = rk[3 * g + 1], r2 = rk[3 * g + 2];
+            int av = (r <= r0) | ((r <= r1) << 1) | ((r <= r2) << 2);
+            int fo = (r == r0) | ((r == r1) << 1) | ((r == r2) << 2);
+            int sh = r < GS;
+            if (sh) fo |= 3;
+            return cellC[patAt0(g, w) | (av << 4) | (fo << 7) | (sh << 10) | (fb << 11)];
+        };
+        float best = 1e9;
+        for (int opt = 0; opt < 4; opt++) {
+            int ws[4], fbs[4], nw = 0;
+            auto add = [&](int w, int f) {
+                for (int i = 0; i < nw; i++) if (ws[i] == w) { fbs[i] |= f; return; }
+                ws[nw] = w; fbs[nw] = f; nw++;
+            };
+            if (opt & 1) add(pX, 4); else add(pZ, 1);
+            if (opt & 2) add(pY, 4); else add(pZ, 2);
+            float d = 0;
+            for (int i = 0; i < nw; i++) d += cellP(ws[i], fbs[i]) - cellP(ws[i], 0);
+            best = min(best, d);
+        }
+        return best;
+    };
+    {
+        // 検算: ビット版 = 表の和
+        int bad = 0;
+        for (int g = 0; g < G; g++) if (fabs(bpCost(g) - gsum[g]) > 1e-3 || fabs(extraFresh(g) - gex[g]) > 1e-3) bad++;
+        if (bad) cerr << "G7 bpCost mismatch groups=" << bad << endl;
+    }
+    // 目標の入れ替えの差分 (状態は変えない)
+    auto deltaSwapT = [&](int ga, int ra, int gb, int rb) -> double {
+        int ks[6], nk = 0;
+        for (int i = 0; i < 3; i++) { ks[nk++] = 3 * ga + i; if (gb != ga) ks[nk++] = 3 * gb + i; }
+        // 色の欠け: 影響する rank の hasC を一時的に書き換えて数える
+        int rs[6], nr = 0;
+        for (int i = 0; i < nk; i++) { int r = rk[ks[i]]; bool f = false; for (int j = 0; j < nr; j++) if (rs[j] == r) f = true; if (!f) rs[nr++] = r; }
+        double m0 = 0; for (int j = 0; j < nr; j++) m0 += (hasC[rs[j]][0] == 0) + (hasC[rs[j]][1] == 0);
+        for (int i = 0; i < nk; i++) hasC[rk[ks[i]]][colAtPark(ks[i])]--;
+        swap(grp[ga][ra], grp[gb][rb]);
+        for (int i = 0; i < nk; i++) hasC[rk[ks[i]]][colAtPark(ks[i])]++;
+        double m1 = 0; for (int j = 0; j < nr; j++) m1 += (hasC[rs[j]][0] == 0) + (hasC[rs[j]][1] == 0);
+        double d = bpCost(ga) + extraFresh(ga) - gsum[ga] - gex[ga];
+        if (gb != ga) d += bpCost(gb) + extraFresh(gb) - gsum[gb] - gex[gb];
+        for (int i = 0; i < nk; i++) hasC[rk[ks[i]]][colAtPark(ks[i])]--;
+        swap(grp[ga][ra], grp[gb][rb]);
+        for (int i = 0; i < nk; i++) hasC[rk[ks[i]]][colAtPark(ks[i])]++;
+        return d + WMISS * (m1 - m0);
+    };
+    // 紙 k を rank nr へ動かしたときのグループ g の (セル + 制約) の変化量。状態は変えない (一時的に書き換えて戻す)
+    static float ccBuf[64];
+    auto deltaGroup = [&](int k, int nr) -> double {
+        int g = k / 3, r0 = rk[k];
+        int lo = min(r0, nr), hi = max(r0, nr);
+        rk[k] = nr;
+        double d = 0;
+        for (int r = lo; r <= hi; r++) { int w = wr[r]; ccBuf[r - lo] = cc[g][w]; float v = cellC[cellOf(g, w, 0)]; d += v - cc[g][w]; cc[g][w] = v; }
+        d += extraOf(g, nullptr) - gex[g];
+        for (int r = lo; r <= hi; r++) cc[g][wr[r]] = ccBuf[r - lo];
+        rk[k] = r0;
+        return d;
+    };
+    auto missOf = [&](int r, int h0, int h1) { return mwt[r] * ((h0 == 0) + (h1 == 0)); };
+    static float logT[65536];
+    for (int i = 0; i < 65536; i++) logT[i] = (float)log((i + 0.5) / 65536.0);
+    int PSW = (int)envd("AHC_PSW", 8);
+    bool EVAL1 = envd("AHC_EVAL1", 1) != 0;   // /32: 窓入れ替え
+    int TSW = (int)envd("AHC_TSW", 0);   // /32: 目標入れ替え (効かないので既定 0)
+    int DEEPN = N - GS;
+    // 安全弁: プログラム開始からの経過で打ち切る (通常は反復回数で終わる)。
+    // AtCoder はローカルより約 15% 遅いので、開始から 1.15s で止め、注文の処理 (~0.25s) を含めて全体 1.5s 以内に収める
+    double SATL = envd("AHC_PSTOP", 1.15);
+    long long it = 0;
+    // 第 3 段 (IT3 > 0): 低温で目標の入れ替え (切り詰めを見た組分けの微調整) と駐車を混ぜる
+    long long IT3 = (long long)envd("AHC_P3IT", 0);
+    double T30 = envd("AHC_P3T0", 0.3), T31 = envd("AHC_P3T1", 0.02);
+    int PSW2 = PSW, TSW2 = TSW, PSW3 = (int)envd("AHC_P3PSW", 8), TSW3 = (int)envd("AHC_P3TSW", 8);
+    for (; it < IT2 + IT3; it++) {
+        if ((it & 1023) == 0) {
+            if (it < IT2) { temp = T0 * pow(T1 / T0, (double)it / IT2); PSW = PSW2; TSW = TSW2; }
+            else { temp = T30 * pow(T31 / T30, (double)(it - IT2) / IT3); PSW = PSW3; TSW = TSW3; }
+            if (chrono::duration<double>(chrono::steady_clock::now() - PROG_T0).count() > SATL) break;
+        }
+        unsigned rr = rg.u32() & 31;
+        double thr = curv - temp * logT[rg.u32() & 65535];  // 最小化: 新しい値 <= thr なら受理
+        if ((int)rr < PSW) {
+            int a = GS + rg.u32() % DEEPN, b2;
+            if (rg.u32() & 3) { b2 = a + 1 + rg.u32() % 5; if (b2 >= N) continue; } else { b2 = GS + rg.u32() % DEEPN; if (b2 == a) continue; }
+            if (a > b2) swap(a, b2);
+            swapWin(a, b2);
+            double nv = objv();
+            if (nv <= thr) curv = nv; else swapWin(a, b2);
+        } else if ((int)rr < PSW + TSW) {
+            int ga = rg.u32() % G, gb = rg.u32() % G, ra = rg.u32() % 4, rb = rg.u32() % 4;
+            if (ga == gb && ra == rb) continue;
+            if (EVAL1) {
+                double nv = curv + deltaSwapT(ga, ra, gb, rb);
+                if (nv <= thr) { swapTargets(ga, ra, gb, rb); curv = objv(); }
+            } else {
+                swapTargets(ga, ra, gb, rb);
+                double nv = objv();
+                if (nv <= thr) curv = nv; else swapTargets(ga, ra, gb, rb);
+            }
+        } else if (rr & 1) {
+            int k = rg.u32() % NPp, r0 = rk[k];
+            int nr = (rg.u32() & 1) ? GS + (int)(rg.u32() % DEEPN) : r0 + (int)(rg.u32() % 7) - 3;
+            if (nr < GS || nr >= N || nr == r0) continue;
+            if (EVAL1) {
+                // 先に差分を評価し、受理するときだけ適用する
+                int c0 = colAtPark(k);
+                int c1 = (int)(tgt[grp[k / 3][k % 3 == 2 ? 2 : k % 3]] >> wr[nr] & 1);
+                int a0 = cntR[r0], a1 = cntR[nr];
+                double dex = (double)(a0 - 1) * (a0 - 2) + (double)(a1 + 1) * a1 - (double)a0 * (a0 - 1) - (double)a1 * (a1 - 1);
+                int h00 = hasC[r0][0] - (c0 == 0), h01 = hasC[r0][1] - (c0 == 1);
+                int h10 = hasC[nr][0] + (c1 == 0), h11 = hasC[nr][1] + (c1 == 1);
+                double dmiss = missOf(r0, h00, h01) + missOf(nr, h10, h11) - missOf(r0, hasC[r0][0], hasC[r0][1]) - missOf(nr, hasC[nr][0], hasC[nr][1]);
+                double nv = curv + deltaGroup(k, nr) + KAP * dex + WMISS * dmiss;
+                if (nv <= thr) { moveRank(k, nr); curv = objv(); }
+            } else {
+                moveRank(k, nr);
+                double nv = objv();
+                if (nv <= thr) curv = nv; else moveRank(k, r0);
+            }
+        } else {
+            int k1 = rg.u32() % NPp, k2 = rg.u32() % NPp;
+            int r1 = rk[k1], r2 = rk[k2];
+            if (r1 == r2) continue;
+            if (EVAL1 && k1 / 3 != k2 / 3) {
+                // 別グループの紙どうしの rank 交換: 区間の枚数は変わらない。色の欠けは r1, r2 で再計算
+                int ca1 = colAtPark(k1), ca2 = colAtPark(k2);
+                int cb1 = (int)(tgt[grp[k1 / 3][k1 % 3 == 2 ? 2 : k1 % 3]] >> wr[r2] & 1);
+                int cb2 = (int)(tgt[grp[k2 / 3][k2 % 3 == 2 ? 2 : k2 % 3]] >> wr[r1] & 1);
+                int h10 = hasC[r1][0] - (ca1 == 0) + (cb2 == 0), h11 = hasC[r1][1] - (ca1 == 1) + (cb2 == 1);
+                int h20 = hasC[r2][0] - (ca2 == 0) + (cb1 == 0), h21 = hasC[r2][1] - (ca2 == 1) + (cb1 == 1);
+                double dmiss = missOf(r1, h10, h11) + missOf(r2, h20, h21) - missOf(r1, hasC[r1][0], hasC[r1][1]) - missOf(r2, hasC[r2][0], hasC[r2][1]);
+                double nv = curv + deltaGroup(k1, r2) + deltaGroup(k2, r1) + WMISS * dmiss;
+                if (nv <= thr) { moveRank(k1, r2); moveRank(k2, r1); curv = objv(); }
+            } else {
+                moveRank(k1, r2); moveRank(k2, r1);
+                double nv = objv();
+                if (nv <= thr) curv = nv; else { moveRank(k2, r2); moveRank(k1, r1); }
+            }
+        }
+    }
+    // 修復: 不可能なセル (浅い窓の矛盾・確定誤り) が残ったグループは、目標の入れ替えを総当たりで直す
+    // 候補: 目標の入れ替え / グループの紙の rank 変更 / グループの紙と他の紙の rank 交換。最良の改善を繰り返す
+    for (int rep = 0; rep < 100; rep++) {
+        int bad = -1;
+        for (int g = 0; g < G; g++) if (gsum[g] + gex[g] >= INFC * 0.5) { bad = g; break; }
+        if (bad < 0 && missing == 0) break;
+        double bestv = objv(); int bt = -1, b1 = -1, b2 = -1, b3 = -1, b4 = -1;
+        vector<int> gs;
+        if (bad >= 0) gs.push_back(bad);
+        else {
+            // 色の欠け: 欠けた rank にその色を駐車できる紙を探すため、全グループの紙を候補に
+            for (int g = 0; g < G; g++) gs.push_back(g);
+        }
+        for (int g : gs) {
+            if (bad >= 0) {
+                for (int ra = 0; ra < 4; ra++) for (int gb = 0; gb < G; gb++) for (int rb = 0; rb < 4; rb++) {
+                    if (gb == g && rb == ra) continue;
+                    swapTargets(g, ra, gb, rb);
+                    double nv = objv();
+                    if (nv < bestv - 1e-9) { bestv = nv; bt = 0; b1 = g; b2 = ra; b3 = gb; b4 = rb; }
+                    swapTargets(g, ra, gb, rb);
+                }
+            }
+            for (int i = 0; i < 3; i++) {
+                int k = 3 * g + i, r0 = rk[k];
+                for (int nr = GS; nr < N; nr++) {
+                    if (nr == r0) continue;
+                    moveRank(k, nr);
+                    double nv = objv();
+                    if (nv < bestv - 1e-9) { bestv = nv; bt = 1; b1 = k; b2 = nr; }
+                    moveRank(k, r0);
+                }
+                if (bad >= 0) for (int k2 = 0; k2 < NPp; k2++) {
+                    int r2 = rk[k2];
+                    if (r2 == r0) continue;
+                    moveRank(k, r2); moveRank(k2, r0);
+                    double nv = objv();
+                    if (nv < bestv - 1e-9) { bestv = nv; bt = 2; b1 = k; b2 = k2; }
+                    moveRank(k2, r2); moveRank(k, r0);
+                }
+            }
+        }
+        if (getenv("AHC_DBG")) cerr << "G7 repair bad=" << bad << " missing=" << missing << " best=" << bestv << " type=" << bt << endl;
+        if (bt < 0) break;
+        if (bt == 0) swapTargets(b1, b2, b3, b4);
+        else if (bt == 1) moveRank(b1, b2);
+        else { int ra = rk[b1], rb = rk[b2]; moveRank(b1, rb); moveRank(b2, ra); }
+        curv = objv();
+    }
+    // 検算
+    {
+        double s2 = 0;
+        for (int g = 0; g < G; g++) { fullGroup(g); s2 += gsum[g] + gex[g]; }
+        if (getenv("AHC_DBG")) cerr << "G7 SA incr=" << sumG << " full=" << s2 << endl;
+        sumG = s2;
+    }
+    deskFlips = sumG / P_; deskExpo = expo / P_; deskMissing = missing;
+    // ---------- 3) 紙の生成 ----------
+    // グループごとに制約の選択肢を適用し、窓ごとに (x,y,z) を決める
+    vector<u64> sup(NPp, 0), col(NPp, 0);
+    deskInf = 0; deskShErr = 0;
+    for (int g = 0; g < G; g++) {
+        int bo; extraOf(g, &bo);
+        int pX = wr[rk[3 * g]], pY = wr[rk[3 * g + 1]], pZ = wr[rk[3 * g + 2]];
+        int fbw[N]; memset(fbw, 0, sizeof(fbw));
+        if (bo & 1) fbw[pX] |= 4; else fbw[pZ] |= 1;
+        if (bo & 2) fbw[pY] |= 4; else fbw[pZ] |= 2;
+        for (int w = 0; w < N; w++) {
+            int idx = cellOf(g, w, fbw[w]);
+            if (cellC[idx] >= INFC) { deskInf++; if (rw[w] < GS) deskShErr++; if (getenv("AHC_DBG")) cerr << "G7 INF cell g=" << g << " w=" << w << " rank=" << rw[w] << " pat=" << (int)patC[g][w] << " fb=" << fbw[w] << " rk=" << rk[3*g] << "," << rk[3*g+1] << "," << rk[3*g+2] << " gsum=" << gsum[g] << " gex=" << gex[g] << endl; }
+            int m = cellM[idx];
+            for (int i = 0; i < 3; i++) if (m >> i & 1) sup[3 * g + i] |= 1ULL << w;
+        }
+        col[3 * g] = tgt[grp[g][0]]; col[3 * g + 1] = tgt[grp[g][1]]; col[3 * g + 2] = tgt[grp[g][2]];
+    }
+    for (int k = 0; k < NPp; k++) col[k] &= sup[k];
+    for (int r = 0; r < N; r++) rankOfWin[wr[r]] = rw[wr[r]];
+    for (int w = 0; w < N; w++) rankOfWin[w] = rw[w];
+    // 重ね順: rank GS..63 の区間を浅い順に。区間内は色を交互に
+    vector<PaperDef> papers;
+    vector<int> physOf(NPp, -1);
+    for (int r = GS; r < N; r++) {
+        int w = wr[r];
+        vector<int> cs[2];
+        for (int k : mem[r]) cs[(col[k] >> w) & 1].push_back(k);
+        size_t i0 = 0, i1 = 0;
+        int turn = cs[0].size() >= cs[1].size() ? 0 : 1;
+        while (i0 < cs[0].size() || i1 < cs[1].size()) {
+            int k;
+            if (turn == 0 && i0 < cs[0].size()) k = cs[0][i0++];
+            else if (turn == 1 && i1 < cs[1].size()) k = cs[1][i1++];
+            else if (i0 < cs[0].size()) k = cs[0][i0++];
+            else k = cs[1][i1++];
+            turn ^= 1;
+            physOf[k] = (int)papers.size();
+            papers.push_back(PaperDef{sup[k], col[k], false, w});
+        }
+    }
+    if (getenv("AHC_PROBE")) {
+        // role-wise rank histogram and support sizes
+        double sr[3]={0,0,0}, ss[3]={0,0,0}; int hist[3][64]; memset(hist,0,sizeof(hist));
+        for (int g = 0; g < G; g++) for (int i = 0; i < 3; i++) { int r = rk[3*g+i]; sr[i]+=r; ss[i]+=__builtin_popcountll(sup[3*g+i]); hist[i][r]++; }
+        cerr << "PROBE avgRank X=" << sr[0]/G << " Y=" << sr[1]/G << " Z=" << sr[2]/G << " avgSupp X=" << ss[0]/G << " Y=" << ss[1]/G << " Z=" << ss[2]/G << endl;
+        for (int i = 0; i < 3; i++) { cerr << "PROBE hist" << "XYZ"[i] << ":"; for (int r = GS; r < N; r++) cerr << " " << hist[i][r]; cerr << endl; }
+        // uncovered count per rank and parked colors per rank
+        int U[64]; memset(U,0,sizeof(U)); int hc[64][2]; memset(hc,0,sizeof(hc));
+        for (int g = 0; g < G; g++) {
+            u64 X = sup[3*g], Y = sup[3*g+1], Z = sup[3*g+2];
+            u64 cv[4] = {X, Y, X|Z, Y|Z};
+            for (int t = 0; t < 4; t++) for (int w = 0; w < N; w++) if (!(cv[t] >> w & 1)) U[rw[w]]++;
+            for (int i = 0; i < 3; i++) { int k = 3*g+i; int w = wr[rk[k]]; hc[rk[k]][(col[k] >> w) & 1]++; }
+        }
+        cerr << "PROBE U:"; for (int r = GS; r < N; r++) cerr << " " << U[r]; cerr << endl;
+        cerr << "PROBE miss:"; int nm = 0; for (int r = GS; r < N; r++) { int m = (hc[r][0]==0) + (hc[r][1]==0); if (m) { cerr << " r" << r << "(U=" << U[r] << ",c=" << hc[r][0]+hc[r][1] << ")"; nm += m; } } cerr << " total=" << nm << endl;
+    }
+    mainList.assign(P_, {});
+    for (int g = 0; g < G; g++) {
+        int X = physOf[3 * g], Y = physOf[3 * g + 1], Z = physOf[3 * g + 2];
+        int t1 = grp[g][0], t2 = grp[g][1], t3 = grp[g][2], t4 = grp[g][3];
+        mainList[t1] = {X}; mainList[t2] = {Y}; mainList[t3] = {X, Z}; mainList[t4] = {Y, Z};
+        roleOf[t1] = 0; roleOf[t2] = 1; roleOf[t3] = 2; roleOf[t4] = 3;
+        for (int i = 0; i < 4; i++) groupOf[grp[g][i]] = g;
+    }
+    {
+        string rkS;
+        for (int r = GS; r < N; r++) rkS += to_string(cntR[r]) + " ";
+        double sS = 0; for (int k = 0; k < NPp; k++) sS += __builtin_popcountll(sup[k]);
+        cerr << "G7 time: groupSA=" << tGroupSA << " total=" << chrono::duration<double>(chrono::steady_clock::now() - G7T0).count() << endl;
+        cerr << "G7 design: GS=" << GS << " groupObj=" << tot / G << " SAit=" << it << " deskFlips=" << deskFlips << " deskExpo=" << deskExpo
+             << " desk=" << deskFlips + deskExpo + 3.0 << " missing=" << missing << " inf=" << deskInf << " shErr=" << deskShErr
+             << " avgSupp=" << sS / NPp << " capByRank=" << rkS << endl;
+    }
+    return papers;
+}
+
+// ---- 07: グループ構造の注文ごとの計画 (06 の solvePlan を 1〜2 枚の主に一般化) ----
+// 主 ML = [下, 上] (t1/t2 は 1 枚)。covM = 主の支持の和集合 (浅い窓は必ず含む)。
+// 1. 外す (LAZY / REPOS)  2. Phase A 範囲塗り (主の駐車窓を覆わない)  3. 主を塗る
+//    2 枚: (a) 下を一番上 → 上を露出して一番上 / (b) 上を一番上 → 下を露出して d=1 / (c) 下を上の駐車 rank より深く仮置き
+// 4. Phase B  5. 反転
+int CHECKVIS = 0; long long statInvis = 0, statUncover = 0;
+long long statGA = 0, statGB = 0, statGC = 0, statGFail = 0, statGMainExp = 0, statGMainMoves = 0, statGRem = 0;
+vector<pair<int, int>> solveGroup(u64 T, int b) {
+    State s = cur;
+    fullCalc(s, T);
+    vector<pair<int, int>> ops;
+    const char* mvTag = "";
+    auto mv = [&](int k, int np2) {
+        int d = (np2 + 1) / 2 - (2 * s.pos[k] < np2 ? 1 : 0);
+        if (d == s.pos[k]) return;
+        if (CHECKVIS && !topMask(s, k)) { statInvis++; if (statInvis < 20) cerr << "INVISIBLE move k=" << k << " tag=" << mvTag << " painted=" << painted[k] << " pos=" << (int)s.pos[k] << endl; }
+        applyMove(s, k, np2, T);
+        ops.push_back({k, d});
+    };
+    auto isHome = [&](int x) { return anchorWin[x] >= 0 && !painted[x]; };
+    vector<int> anc;
+    auto anchorsAt = [&](int p, vector<int>& out) {
+        out.clear();
+        for (uint8_t x : column_[p]) if (anchorWin[x] == p && isHome(x)) out.push_back(x);
+        sort(out.begin(), out.end(), [&](int a, int c) { return s.pos[a] < s.pos[c]; });
+    };
+    u64 covM = 0;
+    const vector<int>& ML = G7::mainList[b];
+    auto inML = [&](int x) { for (int q : ML) if (q == x) return true; return false; };
+    // 区間へ戻す位置
+    auto homeNp2 = [&](int k) -> int {
+        int p = anchorWin[k];
+        anchorsAt(p, anc);
+        if (anc.empty()) {
+            int r = rankOfWin[p], best = 1000;
+            for (int x = 0; x < K; x++) if (isHome(x) && supp[x] && rankOfWin[anchorWin[x]] > r) best = min(best, (int)s.pos[x]);
+            return best < 1000 ? 2 * best - 1 : BOTTOM2;
+        }
+        int tp = (T >> p) & 1;
+        int best = -1; double bsc = 1e9;
+        int L = (int)anc.size();
+        for (int i = 0; i <= L; i++) {
+            int np2 = (i == 0) ? 2 * s.pos[anc[0]] - 1 : 2 * s.pos[anc[i - 1]] + 1;
+            if (np2 <= 2 * s.pos[k]) continue;
+            int t, u;
+            afterMoveAt(s, k, np2, p, t, u);
+            bool cvp = REINSCOV && (covM >> p & 1);
+            double sc = (colorAt(t, p) != tp ? (cvp ? 0.0 : 1.0) : 0.0) + (u != 255 && colorAt(u, p) == colorAt(t, p) ? (cvp ? REINSU : REINSU2) : 0.0) + i * (cvp ? REINSC : REINS);
+            if (sc < bsc) { bsc = sc; best = np2; }
+        }
+        if (best < 0) best = 2 * s.pos[anc.back()] + 1;
+        return best;
+    };
+    auto reinsert = [&](int k) {
+        mv(k, homeNp2(k));
+        painted[k] = false;
+        statRemove++;
+    };
+    // 0. 主: 隠れた塗り済みの主の紙は先に区間へ戻す
+    // 塗り済みの主の紙は、一番上 (位置 0/1) で見えているものだけそのまま使う。それ以外は区間へ戻して露出し直す
+    // (外す処理や範囲塗りで覆われて動かせなくなるのを防ぐ)
+    // 隠れている塗り済みの紙 q を見えるようにする: q の支持窓のうち、q より上で覆う紙が最も少ない窓 j を選び、
+    // j の最上位を順に区間へ戻す (q より上で j を覆うのは塗り済みの紙だけ)
+    auto uncover = [&](int q) -> bool {
+        for (int guard = 0; guard < 40 && !topMask(s, q); guard++) {
+            int bj = -1, bc = 1000;
+            u64 m = supp[q];
+            while (m) {
+                int j = __builtin_ctzll(m); m &= m - 1;
+                int c = 0; bool ok = true;
+                for (uint8_t x : column_[j]) if (s.pos[x] < s.pos[q]) { c++; if (!painted[x]) ok = false; }
+                if (ok && c < bc) { bc = c; bj = j; }
+            }
+            if (bj < 0) return false;
+            int t = s.c0[bj];
+            if (t == q || !painted[t]) return false;
+            reinsert(t);
+            statUncover++;
+        }
+        return topMask(s, q) != 0;
+    };
+    for (int q : ML) if (painted[q] && (s.pos[q] > 1 || !topMask(s, q))) { if (uncover(q)) reinsert(q); }
+    for (int q : ML) covM |= supp[q];
+    u64 avoidW = 0;  // 露出が必要な主の紙の駐車窓
+    for (int q : ML) if (!painted[q]) avoidW |= 1ULL << anchorWin[q];
+    auto avoidOK = [&](int j, int t) { return !(avoidW >> j & 1) || isHome(t) || (anchorWin[t] == j && inML(t) && !painted[t]); };
+    // REPOS
+    auto evalMoveBad = [&](int f, int np2, int& nbad, bool& ok) {
+        nbad = 0; ok = true;
+        u64 m = supp[f];
+        while (m) {
+            int j = __builtin_ctzll(m); m &= m - 1;
+            int t, u;
+            afterMoveAt(s, f, np2, j, t, u);
+            if (!avoidOK(j, t)) { ok = false; return; }
+            if (covM >> j & 1) continue;
+            if (colorAt(t, j) != (int)((T >> j) & 1)) {
+                if (painted[t]) { ok = false; return; }
+                nbad++;
+            }
+        }
+    };
+    int regTop[N + 1];
+    static int tauOfPos[K];
+    auto prepRegions = [&]() {
+        for (int r = 0; r <= N; r++) regTop[r] = 1000;
+        for (int x = 0; x < K; x++) {
+            if (!isHome(x) || !supp[x]) continue;
+            int r = rankOfWin[anchorWin[x]];
+            regTop[r] = min(regTop[r], (int)s.pos[x]);
+        }
+        for (int r = N - 1; r >= 0; r--) regTop[r] = min(regTop[r], regTop[r + 1]);
+        int th = -1;
+        for (int ps = 0; ps < K; ps++) {
+            while (th + 1 < N && regTop[th + 1] <= ps) th++;
+            tauOfPos[ps] = th;
+        }
+    };
+    const int LB0 = G7::GS;
+    auto tryRepos = [&](int f) -> bool {
+        int p = anchorWin[f];
+        int homeNp = homeNp2(f);
+        int hb; bool hok;
+        evalMoveBad(f, homeNp, hb, hok);
+        if (!hok) hb += 2;
+        prepRegions();
+        int rp = rankOfWin[p];
+        double best = REPTH; int bnp = -1;
+        for (int th = rp - 1; th >= LB0; th--) {
+            if (regTop[th] >= 1000) continue;
+            int q = s.ord[regTop[th]];
+            if (q == f) continue;
+            int np2 = 2 * regTop[th] - 1;
+            if (np2 <= 2 * s.pos[f]) continue;
+            int nb; bool ok;
+            evalMoveBad(f, np2, nb, ok);
+            if (!ok) continue;
+            double v = (hb - nb) - REM;
+            if (v > best) { best = v; bnp = np2; }
+        }
+        if (bnp < 0) return false;
+        mv(f, bnp);
+        statRepos++;
+        statReposGain += (long long)(best + REM);
+        return true;
+    };
+    // 1. 外す
+    size_t ops0 = ops.size();
+    for (int guard = 0; guard < 300; guard++) {
+        int found = -1;
+        u64 bad = (s.disp ^ T) & (LAZY ? ~covM : ~0ULL);
+        while (bad) {
+            int j = __builtin_ctzll(bad); bad &= bad - 1;
+            int t = s.c0[j];
+            if (painted[t] && !inML(t)) { found = t; break; }
+        }
+        if (found < 0) {
+            u64 m = avoidW;
+            while (m) {
+                int j = __builtin_ctzll(m); m &= m - 1;
+                int t = s.c0[j];
+                if (!avoidOK(j, t)) { found = t; break; }
+            }
+        }
+        if (found < 0) break;
+        if (painted[found] && !inML(found) && REPOS && tryRepos(found)) continue;
+        reinsert(found);
+        if (inML(found)) avoidW |= 1ULL << anchorWin[found];
+    }
+    statGRem += ops.size() - ops0;
+    // 範囲塗り
+    struct RCand { double net; int k, th; };
+    static double bval[N];
+    static bool binf[N];
+    u64 badNowE = 0;
+    auto evalOne = [&](int k, double cut, int& bth) -> double {
+        const double NG = -1e18;
+        if (!supp[k] || anchorWin[k] < 0 || inML(k) || painted[k]) return NG;
+        int p = anchorWin[k], rp = rankOfWin[p];
+        if (avoidW >> p & 1) return NG;
+        int t0p = s.c0[p];
+        if (t0p != k && !isHome(t0p)) return NG;
+        int ub = __builtin_popcountll(badNowE & supp[k] & ~covM);
+        if (ub - 1 - REM <= cut) return NG;
+        anchorsAt(p, anc);
+        if ((int)anc.size() <= 1) return NG;
+        int blockers = 0;
+        for (int x : anc) { if (x == k) break; blockers++; }
+        if (ub - blockers - 1 - REM <= cut) return NG;
+        int lb = LB0;
+        u64 av = avoidW & supp[k];
+        while (av) { int j = __builtin_ctzll(av); av &= av - 1; lb = max(lb, rankOfWin[j] + 1); }
+        if (lb >= rp) return NG;
+        for (int r = 0; r <= rp; r++) { bval[r] = 0; binf[r] = false; }
+        u64 m = supp[k] & ~covM;
+        while (m) {
+            int j = __builtin_ctzll(m); m &= m - 1;
+            int t0 = s.c0[j];
+            int e = (t0 == k) ? rp : min(rankOfWin[j], tauOfPos[s.pos[t0]]);
+            if (e < 0) continue;
+            int tj = (T >> j) & 1, kc = colorAt(k, j), cc = colorAt(t0, j);
+            if (kc == tj) bval[e] += (cc != tj);
+            else binf[e] = true;
+        }
+        double v = bval[rp];
+        bool inf = binf[rp];
+        double bestV = -1e9; int bestTh = -1;
+        for (int th = rp - 1; th >= lb; th--) {
+            v += bval[th]; inf = inf || binf[th];
+            if (inf) break;
+            if (v > bestV) { bestV = v; bestTh = th; }
+        }
+        if (bestTh < 0) return NG;
+        bth = bestTh;
+        return bestV - blockers - 1 - REM;
+    };
+    auto evalCands = [&](double thr, int topn, vector<RCand>& out) {
+        out.clear();
+        prepRegions();
+        badNowE = (s.disp ^ T) & ~covM;
+        double cut = thr;
+        for (int k = 0; k < K; k++) {
+            int th;
+            double net = evalOne(k, cut, th);
+            if (net <= cut) continue;
+            out.push_back({net, k, th});
+            sort(out.begin(), out.end(), [](const RCand& a, const RCand& c) { return a.net > c.net; });
+            if ((int)out.size() > topn) out.pop_back();
+            if ((int)out.size() == topn) cut = max(thr, out.back().net);
+        }
+    };
+    auto applyCand = [&](int bk, int bth, bool phaseA) -> bool {
+        prepRegions();
+        int p = anchorWin[bk];
+        int qins = -1, pq = 1000;
+        for (int x = 0; x < K; x++) {
+            if (!isHome(x) || !supp[x] || rankOfWin[anchorWin[x]] < bth) continue;
+            if (s.pos[x] < pq) { pq = s.pos[x]; qins = x; }
+        }
+        if (qins < 0) return false;
+        int last = bk;
+        for (int g2 = 0; g2 < 64 && s.c0[p] != bk; g2++) {
+            int t = s.c0[p];
+            mv(t, 2 * s.pos[last] + 1);
+            last = t;
+            statL2Exp++;
+        }
+        u64 before = s.disp ^ T;
+        mv(bk, 2 * s.pos[qins] - 1);
+        painted[bk] = true;
+        if (phaseA) statL2A++; else statL2B++;
+        statL2++;
+        statL2Gain += __builtin_popcountll(before & ~(s.disp ^ T) & ~covM);
+        return true;
+    };
+    vector<RCand> cands, cands2;
+    auto rangeLoop = [&](bool phaseA) {
+        double thr = phaseA ? L2TH : L2THB;
+        for (int it = 0; it < L2MAX; it++) {
+            evalCands(thr, LA > 0 ? LA : 1, cands);
+            if (cands.empty()) break;
+            int pick = 0;
+            if (LA > 1 && cands.size() > 1) {
+                State s0 = s;
+                static bool pt0[K];
+                memcpy(pt0, painted, sizeof(painted));
+                size_t nops = ops.size();
+                long long st[5] = {statL2Exp, statL2A, statL2B, statL2Gain, statL2};
+                double bestTot = -1e18;
+                for (int i = 0; i < (int)cands.size(); i++) {
+                    applyCand(cands[i].k, cands[i].th, phaseA);
+                    evalCands(thr, 1, cands2);
+                    double tot = cands[i].net + (cands2.empty() ? 0.0 : LAW * (cands2[0].net - thr));
+                    if (tot > bestTot + 1e-9) { bestTot = tot; pick = i; }
+                    s = s0; memcpy(painted, pt0, sizeof(painted));
+                    ops.resize(nops);
+                    statL2Exp = st[0]; statL2A = st[1]; statL2B = st[2]; statL2Gain = st[3]; statL2 = st[4];
+                }
+            }
+            if (!applyCand(cands[pick].k, cands[pick].th, phaseA)) break;
+        }
+    };
+    size_t opsRem = ops.size();
+    if (PHASEA && avoidW) rangeLoop(true);
+    size_t opsA = ops.size();
+    // 2. 主を塗る
+    // 露出: q を駐車窓の最上位にする (上にある home の紙を q の直下へ)。失敗 (塗り済みの主の紙が覆う) なら false
+    auto expose = [&](int q) -> bool {
+        if (painted[q]) return topMask(s, q) != 0;
+        int p = anchorWin[q], last = q;
+        for (int g2 = 0; g2 < 80 && s.c0[p] != q; g2++) {
+            int t = s.c0[p];
+            if (painted[t]) { if (inML(t)) return false; reinsert(t); continue; }
+            mv(t, 2 * s.pos[last] + 1);
+            last = t;
+            statGMainExp++;
+        }
+        return s.c0[p] == q;
+    };
+    if (ML.size() == 1) {
+        int q = ML[0];
+        expose(q);
+        if (topMask(s, q)) { mv(q, -1); painted[q] = true; }
+        else statGFail++;
+    } else if (ML.size() == 2) {
+        int L = ML[0], U = ML[1];
+        State s0 = s;
+        static bool pt0[K];
+        memcpy(pt0, painted, sizeof(painted));
+        size_t nops = ops.size();
+        long long sr = statRemove, se = statGMainExp;
+        auto restore = [&]() { s = s0; memcpy(painted, pt0, sizeof(painted)); ops.resize(nops); statRemove = sr; statGMainExp = se; };
+        bool ok = false;
+        // (a) 下 → 上
+        if (expose(L) && topMask(s, L)) {
+            mv(L, -1); painted[L] = true;
+            if (expose(U) && topMask(s, U)) { mv(U, -1); painted[U] = true; ok = true; statGA++; }
+        }
+        if (!ok) {
+            restore();
+            // (b) 上 → 下を d=1
+            if (expose(U) && topMask(s, U)) {
+                mv(U, -1); painted[U] = true;
+                if (expose(L) && topMask(s, L)) { mv(L, 2 * s.pos[U] + 1); painted[L] = true; ok = (s.pos[U] == 0 && s.pos[L] == 1); if (ok) statGB++; }
+            }
+        }
+        if (!ok) {
+            restore();
+            // (c) 下を「上の駐車 rank より深い区間」の直上に仮置き → 上を露出して一番上 → 下を d=1
+            int ru = rankOfWin[anchorWin[U]], rl = rankOfWin[anchorWin[L]];
+            if (ru < rl && expose(L) && topMask(s, L)) {
+                painted[L] = true;
+                prepRegions();
+                int ip = regTop[ru + 1];
+                if (ip < 1000 && ip > s.pos[L]) mv(L, 2 * ip - 1); else mv(L, -1);
+                if (expose(U) && topMask(s, U)) {
+                    mv(U, -1); painted[U] = true;
+                    if (topMask(s, L)) { mv(L, 2 * s.pos[U] + 1); ok = (s.pos[U] == 0 && s.pos[L] == 1); if (ok) statGC++; }
+                }
+            }
+        }
+        if (!ok) {
+            statGFail++;
+            if (getenv("AHC_DBG")) {
+                restore();
+                int pL = anchorWin[L], pU = anchorWin[U];
+                cerr << "gFail L=" << L << " U=" << U << " rL=" << rankOfWin[pL] << " rU=" << rankOfWin[pU] << " pU_in_L=" << (supp[L] >> pU & 1)
+                     << " pL_in_U=" << (supp[U] >> pL & 1) << " paintedL=" << painted[L] << " paintedU=" << painted[U]
+                     << " topAt_pL=" << (int)s.c0[pL] << " topAt_pU=" << (int)s.c0[pU] << " visL=" << (topMask(s, L) != 0) << " visU=" << (topMask(s, U) != 0) << endl;
+            }
+        }
+    }
+    statGMainMoves += ops.size() - opsA;
+    size_t opsMain = ops.size();
+    rangeLoop(false);
+    size_t opsB = ops.size();
+    if (getenv("AHC_NCI")) {
+        // 第12回: 範囲塗りの「連続した範囲」の制約を外した理想（紙は自分が正しい窓だけに見せられる）の残りの得
+        u64 bad0 = s.disp ^ T;
+        long long sv[2] = {0, 0}, pk[2] = {0, 0};
+        for (int mode = 0; mode < 2; mode++) {
+            u64 b = bad0;
+            static char cand[K];
+            for (int k = 0; k < K; k++) cand[k] = mode == 1;
+            if (mode == 0) for (int j = 0; j < N; j++) cand[s.c0[j]] = 1;
+            for (int k = 0; k < K; k++) if (painted[k]) cand[k] = 0;
+            while (b) {
+                int best = -1, bf = 0;
+                for (int k = 0; k < K; k++) if (cand[k]) {
+                    int f = __builtin_popcountll(b & supp[k] & ~(colr[k] ^ T));
+                    if (f > bf) { bf = f; best = k; }
+                }
+                if (bf < 3) break;
+                sv[mode] += bf - 2; pk[mode]++;
+                b &= ~(supp[best] & ~(colr[best] ^ T)); cand[best] = 0;
+            }
+        }
+        fprintf(stderr, "NCI %d %lld %lld %lld %lld\n", __builtin_popcountll(bad0), sv[0], pk[0], sv[1], pk[1]);
+    }
+    // 3. 反転
+    static int GENFLIP = (int)envd("AHC_GENFLIP", 0);
+    u64 skipMask = 0;
+    for (int guard = 0; guard < 400; guard++) {
+        u64 bad = (s.disp ^ T) & ~skipMask;
+        if (!bad) break;
+        int j = __builtin_ctzll(bad);
+        int t = s.c0[j];
+        if (painted[t]) { reinsert(t); continue; }
+        int tj = (T >> j) & 1;
+        int q = -1, pq = 1000;
+        for (uint8_t x : column_[j]) {
+            if (anchorWin[x] != j || painted[x]) continue;
+            int px = s.pos[x];
+            if (px > s.pos[t] && px < pq && colorAt(x, j) == tj) { pq = px; q = x; }
+        }
+        if (q < 0 && GENFLIP && anchorWin[t] != j) {
+            // 空き rank の窓: t の区間 (t の駐車窓) の中で j の色が正しい紙の下へ t を移す。区間の他の窓への影響は最小のものを選ぶ
+            int at = anchorWin[t]; int bestBad = 1000;
+            for (uint8_t x : column_[j]) {
+                if (anchorWin[x] != at || painted[x]) continue;
+                int px = s.pos[x];
+                if (px <= s.pos[t] || colorAt(x, j) != tj) continue;
+                // x が新しい最上位になったときの、t の区間が見せる窓での誤り (近似: x と t の色の違う窓のうち T と合わない数)
+                u64 seen = supp[t] & ~(s.disp ^ T) ; (void)seen;
+                int nb = __builtin_popcountll(((colr[x] ^ T) & supp[x]) & (supp[t]) & ~((u64)1 << j) & ~covM);
+                if (nb < bestBad || (nb == bestBad && px < pq)) { bestBad = nb; pq = px; q = x; }
+            }
+        }
+        if (q < 0) { if (GENFLIP) { skipMask |= 1ULL << j; continue; } break; }
+        if (q != s.c1[j]) statFlipExtra++;
+        mv(t, 2 * pq + 1);
+        statFlipDeep++;
+    }
+    if (s.disp != T) {
+        statFail++;
+        if (getenv("AHC_DBG")) cerr << "group policy failed role=" << G7::roleOf[b] << " bad=" << __builtin_popcountll(s.disp ^ T) << endl;
+    }
+    if (DBG_TRACE) {
+        cerr << "TR rem=" << opsRem << " A=" << (opsA - opsRem) << " main=" << (opsMain - opsA)
+             << " B=" << (opsB - opsMain) << " flips=" << (ops.size() - opsB) << " tot=" << ops.size() << " role=" << G7::roleOf[b]
+             << " cov=" << __builtin_popcountll(covM) << endl;
+    }
+    cur = s;
+    return ops;
+}
+
+// 目標グループの一致集合をステンシルにする
+vector<pair<u64, u64>> designGroups(int ns, int m, int szmax) {
+    vector<bool> usedT(P_, false);
+    vector<int> covW(N, 0);
+    vector<pair<u64, u64>> res;
+    mt19937 rg(4242);
+    for (int t = 0; t < ns; t++) {
+        int bestSz = -1; u64 bestS = 0; int bestA = -1; vector<int> bestG;
+        for (int a = 0; a < P_; a++) {
+            if (usedT[a]) continue;
+            u64 S = ~0ULL;
+            vector<int> g = {a};
+            for (int i = 1; i < m; i++) {
+                int bb = -1, bs = -1;
+                for (int c = 0; c < P_; c++) {
+                    if (usedT[c] || find(g.begin(), g.end(), c) != g.end()) continue;
+                    int sz = __builtin_popcountll(S & ~(tgt[a] ^ tgt[c]));
+                    if (sz > bs) { bs = sz; bb = c; }
+                }
+                if (bb < 0) break;
+                g.push_back(bb);
+                S &= ~(tgt[a] ^ tgt[bb]);
+            }
+            int sz = __builtin_popcountll(S);
+            if (sz > bestSz) { bestSz = sz; bestS = S; bestA = a; bestG = g; }
+        }
+        if (bestA < 0) break;
+        for (int c : bestG) usedT[c] = true;
+        u64 S = bestS;
+        if (__builtin_popcountll(S) > szmax) {
+            // 被覆の少ない窓を残す
+            vector<pair<double, int>> w;
+            for (int j = 0; j < N; j++) if (S >> j & 1) w.push_back({covW[j] + (rg() % 1000) * 1e-4, j});
+            sort(w.begin(), w.end());
+            S = 0;
+            for (int i = 0; i < szmax; i++) S |= 1ULL << w[i].second;
+        }
+        for (int j = 0; j < N; j++) if (S >> j & 1) covW[j]++;
+        res.push_back({S, tgt[bestA] & S});
+    }
+    return res;
+}
+
+// ---- ステンシル設計 ----
+vector<pair<u64, u64>> designStencils(int ns, int sz) {
+    // bitset: V[j][v] = v を窓 j に持つ目標集合 (256bit = 4 words)
+    int PW = (P_ + 63) / 64;
+    vector<vector<array<u64, 4>>> V(N, vector<array<u64, 4>>(2));
+    for (int j = 0; j < N; j++)
+        for (int v = 0; v < 2; v++) {
+            V[j][v].fill(0);
+            for (int a = 0; a < P_; a++)
+                if ((int)((tgt[a] >> j) & 1) == v) V[j][v][a >> 6] |= 1ULL << (a & 63);
+        }
+    vector<double> usage(N, 0), cov(P_, 0);
+    vector<pair<u64, u64>> res;
+    mt19937 rg(777);
+    for (int t = 0; t < ns; t++) {
+        double bestScore = -1e18;
+        u64 bestS = 0, bestC = 0;
+        for (int a = 0; a < P_; a++) {
+            array<u64, 4> B;
+            B.fill(0);
+            for (int b = 0; b < P_; b++) B[b >> 6] |= 1ULL << (b & 63);
+            u64 S = 0;
+            for (int step = 0; step < sz; step++) {
+                double bs = -1e18; int bj = -1;
+                for (int j = 0; j < N; j++) {
+                    if (S >> j & 1) continue;
+                    int v = (tgt[a] >> j) & 1;
+                    int c = 0;
+                    for (int w = 0; w < PW; w++) c += __builtin_popcountll(B[w] & V[j][v][w]);
+                    double sc = c - BETA * usage[j] + (rg() % 1000) * 1e-4;
+                    if (sc > bs) { bs = sc; bj = j; }
+                }
+                S |= 1ULL << bj;
+                int v = (tgt[a] >> bj) & 1;
+                for (int w = 0; w < 4; w++) B[w] &= V[bj][v][w];
+            }
+            double sc = 0;
+            for (int b = 0; b < P_; b++) if (B[b >> 6] >> (b & 63) & 1) sc += 1.0 / (1.0 + cov[b]);
+            double us = 0;
+            for (int j = 0; j < N; j++) if (S >> j & 1) us += usage[j];
+            sc -= BETA * us / sz;
+            if (sc > bestScore) { bestScore = sc; bestS = S; bestC = tgt[a] & S; }
+        }
+        res.push_back({bestS, bestC});
+        for (int j = 0; j < N; j++) if (bestS >> j & 1) usage[j] += 1;
+        for (int b = 0; b < P_; b++) if (((tgt[b] ^ bestC) & bestS) == 0) cov[b] += 1;
+    }
+    return res;
+}
+
+int main() {
+    auto t0 = chrono::steady_clock::now();
+    PROG_T0 = t0;
+    auto elapsed = [&]() { return chrono::duration<double>(chrono::steady_clock::now() - t0).count(); };
+    NS = (int)envd("AHC_NS", 64);
+    SSZ = (int)envd("AHC_SZ", 6);
+    INIT = (int)envd("AHC_INIT", 0);
+    BEAMW = (int)envd("AHC_W", 8);
+    LAMBDA = envd("AHC_LAMBDA", 0.0);
+    MU = envd("AHC_MU", 0.0);
+    MUW = envd("AHC_MUW", 0.0);
+    SLACK = (int)envd("AHC_SLACK", 2);
+    CBLK = (int)envd("AHC_CBLK", 2);
+    BETA = envd("AHC_BETA", 0.5);
+    LOCAL = (int)envd("AHC_LOCAL", 0);
+    SINGLE_ALL = (int)envd("AHC_SALL", 0);
+    double TLIM = envd("AHC_TL", 1.75);
+    MODE = (int)envd("AHC_MODE", 2);
+    GROUPM = (int)envd("AHC_M", 2);
+    SZMAX = (int)envd("AHC_SZMAX", 64);
+    REM = envd("AHC_REM", 1.0);
+    NETTH = envd("AHC_NETTH", 0.0);
+    PARK = (int)envd("AHC_PARK", 1);
+    L2 = (int)envd("AHC_L2", 1);
+    REINS = envd("AHC_REINS", 0.01);
+    PREM = (int)envd("AHC_PREM", 0);
+    PREMTH = envd("AHC_PREMTH", 0.0);
+    L2TH = envd("AHC_L2TH", PLAN_DEFAULT_L2TH);
+    PLAN = (int)envd("AHC_PLAN", 1);
+    GROUP = (int)envd("AHC_GROUP", 1);
+    CHECKVIS = (int)envd("AHC_CHECKVIS", 1);
+    PHASEA = (int)envd("AHC_PHASEA", 1);
+    L2MAX = (int)envd("AHC_L2MAX", 6);
+    LAZY = (int)envd("AHC_LAZY", 1);
+    FLOATON = (int)envd("AHC_FLOAT", 1);
+    MISW = envd("AHC_MISW", 1.5);
+    REPOS = (int)envd("AHC_REPOS", 1);
+    REPTH = envd("AHC_REPTH", 0.0);
+    L2THB = envd("AHC_L2THB", L2TH);
+    LA = (int)envd("AHC_LA", 1);
+    LAW = envd("AHC_LAW", 1.0);
+    REINSCOV = (int)envd("AHC_REINSCOV", 1);
+    REINSC = envd("AHC_REINSC", -0.01);
+    REINSU = envd("AHC_REINSU", 0.6);
+    REINSU2 = envd("AHC_REINSU2", 0.6);
+    DBGLB = (int)envd("AHC_DBGLB", 0);
+    DBG_TRACE = getenv("AHC_TRACE") != nullptr;
+    DBG_3 = getenv("AHC_DBG3") != nullptr;
+    TBV = envd("AHC_TBV", 0.0);
+    PAIR = (int)envd("AHC_PAIR", 0);
+    PAIRN = (int)envd("AHC_PAIRN", 4);
+    PAIRTH = envd("AHC_PAIRTH", 0.0);
+    TBW = envd("AHC_TBW", 0.0);
+    BPARK = (int)envd("AHC_BPARK", 1);
+    HALF = (int)envd("AHC_HALF", 1);  // -1: 旧マクロ方策, 0: 新方策 (半駐車なし), 1: 半駐車あり
+
+    int n_, k_;
+    cin >> n_ >> k_ >> P_ >> R_;
+    tgt.resize(P_);
+    for (int a = 0; a < P_; a++) {
+        string s; cin >> s;
+        u64 m = 0;
+        for (int j = 0; j < N; j++) if (s[j] == '1') m |= 1ULL << j;
+        tgt[a] = m;
+    }
+    // ---- 紙の設計 ----
+    if (MODE == 2) {
+        int D = (int)envd("AHC_D", 32);
+        int NP = (int)envd("AHC_NP", 128);
+        auto papers = GROUP ? designGroup() : designAnchor(D, NP, envd("AHC_SA", 1.2), 0);
+        if ((int)papers.size() > K) { cerr << "too many papers " << papers.size() << endl; papers.resize(K); }
+        for (int p = 0; p < K; p++) {
+            if (p < (int)papers.size()) {
+                supp[p] = papers[p].supp; colr[p] = papers[p].colr; isS[p] = papers[p].single; anchorWin[p] = papers[p].win;
+            } else { supp[p] = 0; colr[p] = 0; isS[p] = false; anchorWin[p] = -1; }
+        }
+        cerr << "papers=" << papers.size() << " designTime=" << elapsed() << endl;
+    } else {
+    int nsingle = 2 * N;
+    NS = min(NS, K - nsingle);
+    auto st = MODE == 1 ? designGroups(NS, GROUPM, SZMAX) : designStencils(NS, SSZ);
+    NS = (int)st.size();
+    // 駐車窓の割り当て (AHC_D>0): 深い D 窓 (番号の大きい窓) に容量 ceil(NS/D) ずつ。
+    // ステンシル k の支持は A_k ∩ [0, p_k] に制限 → 初期順で p_k の単セルの直下に置けば他の支持窓では必ず隠れる
+    int DEEP = (int)envd("AHC_D", 0);
+    vector<int> parkW(NS, -1);
+    if (DEEP > 0) {
+        int cap = (NS + DEEP - 1) / DEEP;
+        vector<bool> asg(NS, false);
+        for (int p = N - 1; p >= N - DEEP; p--) {
+            vector<pair<int, int>> cs;
+            u64 pre = (p == 63) ? ~0ULL : ((1ULL << (p + 1)) - 1);
+            for (int k = 0; k < NS; k++)
+                if (!asg[k] && (st[k].first >> p & 1)) cs.push_back({-__builtin_popcountll(st[k].first & pre), k});
+            sort(cs.begin(), cs.end());
+            for (int i = 0; i < (int)cs.size() && i < cap; i++) { asg[cs[i].second] = true; parkW[cs[i].second] = p; }
+        }
+        for (int k = 0; k < NS; k++) {
+            if (parkW[k] < 0) {
+                // 残り: 支持の中で最も深い未満杯でない窓… 簡単のため支持の最大窓
+                parkW[k] = 63 - __builtin_clzll(st[k].first);
+            }
+            int p = parkW[k];
+            u64 pre = (p == 63) ? ~0ULL : ((1ULL << (p + 1)) - 1);
+            st[k].first &= pre;
+            st[k].second &= pre;
+        }
+        INIT = 3;
+    }
+    // 紙番号の割り当て (初期の重ね順 = 番号順)
+    vector<int> order;  // order[i] = 論理紙 id (0..2N-1 単セル: 2j=W_j, 2j+1=B_j; 2N.. ステンシル)
+    vector<u64> lsupp(K, 0), lcol(K, 0);
+    vector<bool> lsingle(K, false);
+    vector<int> lpartner(K, -1);
+    for (int j = 0; j < N; j++) {
+        lsupp[2 * j] = 1ULL << j; lcol[2 * j] = 0; lsingle[2 * j] = true; lpartner[2 * j] = 2 * j + 1;
+        lsupp[2 * j + 1] = 1ULL << j; lcol[2 * j + 1] = 1ULL << j; lsingle[2 * j + 1] = true; lpartner[2 * j + 1] = 2 * j;
+    }
+    for (int t = 0; t < NS; t++) { lsupp[2 * N + t] = st[t].first; lcol[2 * N + t] = st[t].second; }
+    int nused = 2 * N + NS;
+    // 残りは全面穴 (一番下)
+    if (INIT == 0) {
+        for (int t = 0; t < NS; t++) order.push_back(2 * N + t);
+        for (int i = 0; i < 2 * N; i++) order.push_back(i);
+    } else if (INIT == 1) {
+        for (int i = 0; i < 2 * N; i++) order.push_back(i);
+        for (int t = 0; t < NS; t++) order.push_back(2 * N + t);
+    } else if (INIT == 3) {
+        for (int j = 0; j < N; j++) {
+            order.push_back(2 * j); order.push_back(2 * j + 1);
+            for (int t = 0; t < NS; t++) if (parkW[t] == j) order.push_back(2 * N + t);
+        }
+    } else {
+        // W_j 全部, ステンシル, B_j 全部
+        for (int j = 0; j < N; j++) order.push_back(2 * j);
+        for (int t = 0; t < NS; t++) order.push_back(2 * N + t);
+        for (int j = 0; j < N; j++) order.push_back(2 * j + 1);
+    }
+    for (int i = nused; i < K; i++) order.push_back(i);
+    // 物理番号 p = order の index
+    vector<int> phys(K);
+    for (int p = 0; p < K; p++) phys[order[p]] = p;
+    for (int p = 0; p < K; p++) {
+        int l = order[p];
+        supp[p] = lsupp[l]; colr[p] = lcol[l]; isS[p] = lsingle[l];
+        partner_[p] = lsingle[l] ? phys[lpartner[l]] : -1;
+    }
+    for (int j = 0; j < N; j++) { singleOf[j][0] = phys[2 * j]; singleOf[j][1] = phys[2 * j + 1]; }
+    }
+    // 全面穴の紙は isS=false 扱いだが supp=0 なので出てこない
+    for (int p = 0; p < K; p++)
+        for (int j = 0; j < N; j++)
+            if (supp[p] >> j & 1) column_[j].push_back(p);
+    mt19937_64 zr(99);
+    for (int j = 0; j < N; j++)
+        for (int k = 0; k < 256; k++) { Z0[j][k] = zr(); Z1[j][k] = zr(); }
+    // Z の index 255 用
+    // (c1 が 255 になることは単セル2枚があるので無い)
+    if (!LOCAL) {
+        string out;
+        for (int p = 0; p < K; p++) {
+            string s(N, '.');
+            for (int j = 0; j < N; j++) if (supp[p] >> j & 1) s[j] = (colr[p] >> j & 1) ? '1' : '0';
+            out += s; out += '\n';
+        }
+        cout << out;
+        cout.flush();
+    }
+    if (MODE == 2) {
+        for (int j = 0; j < N; j++) winOfRank[rankOfWin[j]] = j;
+        for (int p = 0; p < K; p++) otherSingle[p] = -1;
+        for (int j = 0; j < N; j++) {
+            vector<int> sg; int nst = 0;
+            for (int p = 0; p < K; p++) if (anchorWin[p] == j && supp[p]) { if (isS[p]) sg.push_back(p); else nst++; }
+            pureSingle[j] = (nst == 0 && sg.size() == 2 && colorAt(sg[0], j) != colorAt(sg[1], j));
+            if (sg.size() == 2) { otherSingle[sg[0]] = sg[1]; otherSingle[sg[1]] = sg[0]; }
+        }
+    }
+    matchList.assign(P_, {});
+    for (int a = 0; a < P_; a++)
+        for (int p = 0; p < K; p++)
+            if (!isS[p] && supp[p] && ((tgt[a] ^ colr[p]) & supp[p]) == 0) matchList[a].push_back(p);
+    for (int p = 0; p < K; p++) { cur.ord[p] = p; cur.pos[p] = p; }
+    fullCalc(cur, 0);
+
+    if (getenv("AHC_DUMP")) {
+        for (int w = 0; w < N; w++) fprintf(stderr, "DW %d %d\n", w, rankOfWin[w]);
+        for (int k = 0; k < K; k++) fprintf(stderr, "DP %d %d %llu %llu\n", k, supp[k] ? anchorWin[k] : -1, (unsigned long long)supp[k], (unsigned long long)colr[k]);
+        for (int a = 0; a < P_; a++) { fprintf(stderr, "DT %d %llu", a, (unsigned long long)tgt[a]); for (int k : G7::mainList[a]) fprintf(stderr, " %d", k); fprintf(stderr, "\n"); }
+    }
+    long long T = 0;
+    int E = 0;
+    vector<int> orders;
+    if (LOCAL) {
+        orders.resize(R_);
+        for (auto& a : orders) cin >> a;
+        if (getenv("AHC_ORDSEED")) {
+            mt19937 og((unsigned)envd("AHC_ORDSEED", 1));
+            for (int r = 0; r < R_; r++) {
+                int a;
+                do { a = og() % P_; } while (r > 0 && a == orders[r - 1]);
+                orders[r] = a;
+            }
+        }
+    }
+    double tsearch = 0;
+    int W = BEAMW;
+    for (int r = 0; r < R_; r++) {
+        int a;
+        if (LOCAL) a = orders[r];
+        else {
+            if (!(cin >> a) || a < 0) return 0;
+        }
+        u64 Tm = tgt[a];
+        fullCalc(cur, Tm);
+        double ts = elapsed();
+        // 時間に応じてビーム幅を調整
+        double remain = TLIM - ts;
+        double per = remain / (R_ - r);
+        int Wc = W;
+        if (r > 0) {
+            double avgPer = tsearch / r;
+            if (avgPer > per * 1.05) Wc = max(1, (int)(W * per / avgPer));
+        }
+        if (remain < 0.05) Wc = 1;
+        auto ops = MODE == 2 ? (GROUP ? solveGroup(Tm, a) : PLAN ? solvePlan(Tm, a) : solveAnchor(Tm, a)) : MODE == 1 ? (HALF >= 0 ? solveMacro2(Tm, a) : solveMacro(Tm, a)) : solve(Tm, Wc);
+        tsearch += elapsed() - ts;
+        if (getenv("AHC_PLOG")) {
+            const auto& ml = G7::mainList[a];
+            int mr = -1; u64 cov = 0; int ranks[2] = {-1,-1}; int ii = 0;
+            for (int k : ml) { int rr = rankOfWin[anchorWin[k]]; mr = max(mr, rr); cov |= supp[k]; if (ii < 2) ranks[ii++] = rr; }
+            fprintf(stderr, "PLOG %d %d %d %d %d %d %zu\n", r, G7::roleOf[a], mr, ranks[0], ranks[1], 64 - __builtin_popcountll(cov), ops.size());
+        }
+        // 検証
+        if (cur.disp != Tm) {
+            E++;
+            if (getenv("AHC_ELOG")) { u64 b = cur.disp ^ Tm; string ss; while (b) { int j = __builtin_ctzll(b); b &= b - 1; ss += " " + to_string(rankOfWin[j]); } fprintf(stderr, "ELOG %d role=%d wrongRanks:%s\n", r, G7::roleOf[a], ss.c_str()); }
+        }
+        for (auto [k, d] : ops) if (!isS[k]) statStencilMoves++;
+        statVisSum += visibleStencils(cur);
+        statPenSum += cur.pen;
+        T += ops.size();
+        statMaxOps = max(statMaxOps, (long long)ops.size());
+        if ((int)ops.size() > 2 * K) { cerr << "too many ops" << endl; }
+        if (!LOCAL) {
+            string out = to_string(ops.size()) + "\n";
+            for (auto [k, d] : ops) { out += to_string(k); out += ' '; out += to_string(d); out += '\n'; }
+            cout << out;
+            cout.flush();
+        }
+    }
+    cerr << "stencilMoves/order=" << (double)statStencilMoves / R_ << " fallback=" << statFallback
+         << " visStencil=" << (double)statVisSum / R_ << " stencilTopWin=" << (double)statPenSum / R_
+         << " uses/order=" << (double)statUses / R_ << " expose/order=" << (double)statExpose / R_
+         << " remove/order=" << (double)statRemove / R_ << " gain/use=" << (double)statGain / max(1LL, statUses)
+         << " flipExtra/order=" << (double)statFlipExtra / R_ << " maxOps=" << statMaxOps
+         << " prem/order=" << (double)statPrem / R_ << " L2/order=" << (double)statL2 / R_ << " L2gain/use=" << (double)statL2Gain / max(1LL, statL2) << " L2exp/order=" << (double)statL2Exp / R_
+         << " L2A/order=" << (double)statL2A / R_ << " L2B/order=" << (double)statL2B / R_ << " float/order=" << (double)statFloat / R_
+         << " repos/order=" << (double)statRepos / R_ << " reposGain/use=" << (double)statReposGain / max(1LL, statRepos)
+         << " invis=" << statInvis << " uncover=" << statUncover << " gA=" << statGA << " gB=" << statGB << " gC=" << statGC << " gFail=" << statGFail << " gMainExp/order=" << (double)statGMainExp / R_
+         << " gMainMoves/order=" << (double)statGMainMoves / R_ << " gRem/order=" << (double)statGRem / R_
+         << " fixPure/order=" << (double)statFixPure / R_ << " fixDeep/order=" << (double)statFixDeep / R_ << " flipPure/order=" << (double)statFlipPure / R_ << " flipDeep/order=" << (double)statFlipDeep / R_ << " pair/order=" << (double)statPair / R_ << " lbHit=" << statLbHit << " lbLoss=" << statLbLoss << " lbLossV=" << statLbLossV
+         << " mainSkip=" << statMainSkip << " mainHidden=" << statMainHidden << " mainLast=" << statMainLast << " fail=" << statFail
+         << " time=" << elapsed() << endl;
+    cerr << "E=" << E << " T=" << T << endl;
+    return 0;
+}
