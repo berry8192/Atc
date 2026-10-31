@@ -14,6 +14,8 @@
 //  - v5: 駐車の焼きなましに「隣り合う2区間を窓と紙ごと入れ替える」手 (AHC_IVS=4/32)、組分けの焼きなましに
 //    「部品 (3〜4目標の組) を2ブロックの間で役ごと入れ替える」手 (AHC_GPS=4/32, AHC_GPMASK=496)。ランダム枝探索 第35・36回
 //    v4 と同じ処理: AHC_IVS=0 AHC_GPS=0
+//  - v6: 組分けの焼きなましに「近い目標からの提案」(役の相手にハミング距離が近い AHC_NNK=4 個から入れ替え相手を選ぶ手、AHC_NNP=4/32)。
+//    ランダム枝探索 第40回。v5 と同じ処理: AHC_NNP=0
 // 07b_group_plan: 07_group (v5) の注文ごとの計画 (solveGroup) に「近道の候補」を足したもの。設計は 07 と同一。
 //  - 注文ごとに複数の計画 (候補) を状態のコピーの上で最後まで模擬し、表示が目標と一致し・見えない紙を動かさず・
 //    帳簿 (区間にいる紙は rank 順、塗り済みの紙は自分の区間より上) が整っているものの中から
@@ -2616,6 +2618,20 @@ vector<PaperDef> designSkew() {
     vector<int> gcI(G);
     for (int g = 0; g < G; g++) gcI[g] = gcostI(bmk[g]);
     long long itG = 0;
+    const int NNP = (int)envd("AHC_NNP", 4), NNK = (int)envd("AHC_NNK", 4); long long nnTry = 0, nnAcc = 0;
+    vector<int> posB(P_), posR(P_);
+    for (int g = 0; g < G; g++) for (int t = 0; t < TB; t++) { posB[grp[g][t]] = g; posR[grp[g][t]] = t; }
+    vector<vector<int>> NNL(P_);
+    if (NNP) {
+        for (int y = 0; y < P_; y++) {
+            vector<pair<int, int>> v;
+            for (int x = 0; x < P_; x++) if (x != y) v.push_back({__builtin_popcountll(tgt[x] ^ tgt[y]), x});
+            sort(v.begin(), v.end());
+            for (int i = 0; i < NNK; i++) NNL[y].push_back(v[i].second);
+        }
+    }
+    static const int PARTN[8] = {2, 1, 1, 2, 2, 2, 2, 0};
+    static const int PARTL[8][2] = {{3, 5}, {4, -1}, {6, -1}, {4, 0}, {3, 1}, {6, 0}, {5, 2}, {-1, -1}};
     const int GPS = (int)envd("AHC_GPS", 4), GPSN = (int)envd("AHC_GPSN", 6); long long gpsTry = 0, gpsAcc = 0;
     for (long long it = 0; DTIME || it < IT1; it++) {
         if ((it & 255) == 0) {
@@ -2655,20 +2671,33 @@ vector<PaperDef> designSkew() {
             int na = gcostI(bmk[a]), nb = gcostI(bmk[b2]);
             int d = na + nb - gcI[a] - gcI[b2];
             gpsTry++;
-            if (d <= 0 || 0.5 * d < Tt * logU[rg.u32() & 4095]) { gcI[a] = na; gcI[b2] = nb; for (int i = 0; i < 4 && ps[i] >= 0; i++) swap(grp[a][ps[i]], grp[b2][ps[i]]); gpsAcc++; }
+            if (d <= 0 || 0.5 * d < Tt * logU[rg.u32() & 4095]) { gcI[a] = na; gcI[b2] = nb; for (int i = 0; i < 4 && ps[i] >= 0; i++) { swap(grp[a][ps[i]], grp[b2][ps[i]]); posB[grp[a][ps[i]]] = a; posB[grp[b2][ps[i]]] = b2; } gpsAcc++; }
             else for (int i = 0; i < 4 && ps[i] >= 0; i++) swap(bmk[a][ps[i]], bmk[b2][ps[i]]);
             continue;
+        }
+        int nnA = -1, nnR = -1, nnB = -1, nnQ = -1;
+        if (GFAST && NNP && (int)(rg.u32() & 31) < NNP) {
+            // 第40回: 役 r の相手の目標に近い目標 x を探し、x と (a, r) を入れ替える
+            int a = (int)(((u64)rg.u32() * (unsigned)G) >> 32);
+            unsigned rq = rg.u32();
+            int r = rq % 7;
+            int p = PARTL[r][PARTN[r] == 2 ? (rq >> 8) & 1 : 0];
+            int y = grp[a][p];
+            int x = NNL[y][((u64)rg.u32() * (unsigned)NNK) >> 32];
+            if (posB[x] == a && posR[x] == r) continue;
+            nnA = a; nnR = r; nnB = posB[x]; nnQ = posR[x]; nnTry++;
         }
         if (GFAST) {
             // 速い版: ブロックの目標のビット列を直接持ち (間接参照なし)、費用は 0.5 単位の整数で数える
             int a = (int)(((u64)rg.u32() * (unsigned)G) >> 32), b2 = (int)(((u64)rg.u32() * (unsigned)G) >> 32);
             unsigned rq = rg.u32();
             int r = rq & 7, q = (rq >> 3) & 7;
+            if (nnA >= 0) { a = nnA; r = nnR; b2 = nnB; q = nnQ; }
             if (a == b2 && r == q) continue;
             swap(bmk[a][r], bmk[b2][q]);
             int na = gcostI(bmk[a]), nb = a == b2 ? na : gcostI(bmk[b2]);
             int d = na + (a == b2 ? 0 : nb) - gcI[a] - (a == b2 ? 0 : gcI[b2]);
-            if (d <= 0 || 0.5 * d < Tt * logU[rg.u32() & 4095]) { gcI[a] = na; if (a != b2) gcI[b2] = nb; swap(grp[a][r], grp[b2][q]); }
+            if (d <= 0 || 0.5 * d < Tt * logU[rg.u32() & 4095]) { gcI[a] = na; if (a != b2) gcI[b2] = nb; swap(grp[a][r], grp[b2][q]); posB[grp[a][r]] = a; posR[grp[a][r]] = r; posB[grp[b2][q]] = b2; posR[grp[b2][q]] = q; if (nnA >= 0) nnAcc++; }
             else swap(bmk[a][r], bmk[b2][q]);
             continue;
         }
@@ -2680,6 +2709,7 @@ vector<PaperDef> designSkew() {
         if (d <= 0 || d < Tt * logU[rg.u32() & 4095]) { gc[a] = na; if (a != b2) gc[b2] = nb; tot += d; }
         else swap(grp[a][r], grp[b2][q]);
     }
+    if (getenv("AHC_SKSTAT")) cerr << "SK nn " << nnAcc << "/" << nnTry << endl;
     if (getenv("AHC_SKSTAT")) cerr << "SK group it=" << itG << " gps " << gpsAcc << "/" << gpsTry << " cost=" << [&]{ double t2 = 0; for (int g = 0; g < G; g++) t2 += gcost(grp[g]); return t2; }() << endl;
     if (GFAST) { tot = 0; for (int g = 0; g < G; g++) { gc[g] = gcost(grp[g]); tot += gc[g]; if (fabs(gc[g] - 0.5 * gcI[g]) > 1e-9) cerr << "SK gcostI mismatch" << endl; } }
     // 修復: 浅い窓で表示できないブロックを、目標の入れ替え 1 回で直す。だめなら浅い窓を深い側へ移す
