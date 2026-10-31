@@ -1886,6 +1886,52 @@ vector<PaperDef> designGroup() {
     };
     vector<array<float, 64>> cc(G);
     vector<float> gsum(G, 0), gex(G, 0);
+    // N5h (NEWC=1): 未被覆の期待反転を窓ごとに 2·n0·n1/(n0+n1) で数える (n0/n1 = その窓で未被覆になる目標の白/黒の数)。
+    // 区間の一番上には最後にその窓を必要とした目標の色が残るので、未被覆になる目標どうしの色がそろうほど反転が減る。
+    // NEWC=0 は従来の 0.5/セル。どちらでもセルの (x,y,z) の選び方は表のまま (覆う方が常に得)
+    const bool NEWC = envd("AHC_NEWC", 0) != 0;  // 既定は従来 (N5h は 07 では効かなかった: notes_07g.md)
+    static uint8_t u0t[1 << 14], u1t[1 << 14];
+    static float penT[1 << 14];
+    for (int idx = 0; idx < (1 << 14); idx++) {
+        int pat = idx & 15, m = cellM[idx];
+        int x = m & 1, y = m >> 1 & 1, z = m >> 2 & 1;
+        int c[4] = {pat & 1, pat >> 1 & 1, pat >> 2 & 1, pat >> 3 & 1};
+        bool unc[4] = {!x, !y, !z && !x, !z && !y};
+        int a0 = 0, a1 = 0;
+        for (int i = 0; i < 4; i++) if (unc[i]) { if (c[i]) a1++; else a0++; }
+        bool inf = cellC[idx] >= INFC;
+        u0t[idx] = inf ? 0 : a0; u1t[idx] = inf ? 0 : a1;
+        penT[idx] = inf ? cellC[idx] : 0.0f;
+    }
+    static float fT[257][257];
+    for (int a = 0; a <= 256; a++) for (int c = 0; c <= 256; c++) fT[a][c] = (a + c) ? (float)(2.0 * a * c / (a + c)) : 0.0f;
+    vector<array<int16_t, 64>> cid(G);
+    const int ZIDX = cidx(0, 7, 0, 0, 0);  // 費用 0・未被覆なしのセル (初期値)
+    for (int g = 0; g < G; g++) for (int w = 0; w < N; w++) { cid[g][w] = (int16_t)ZIDX; cc[g][w] = 0; }
+    int n0w[64], n1w[64];
+    memset(n0w, 0, sizeof(n0w)); memset(n1w, 0, sizeof(n1w));
+    vector<float> gpen(G, 0);
+    double sumG = 0, sumWin = 0, sumPen = 0, sumEx = 0;
+    auto setCell = [&](int g, int w, int idx) {
+        if (!NEWC) {  // 従来の数え方: cc だけ (v5 と同じ速さ)
+            float v = cellC[idx], dv = v - cc[g][w];
+            gsum[g] += dv; sumG += dv; cc[g][w] = v;
+            return;
+        }
+        int old = cid[g][w];
+        if (old == idx) return;
+        float dv = cellC[idx] - cc[g][w];
+        gsum[g] += dv; sumG += dv; cc[g][w] = cellC[idx];
+        {
+            int a0 = n0w[w], a1 = n1w[w];
+            int b0 = a0 + u0t[idx] - u0t[old], b1 = a1 + u1t[idx] - u1t[old];
+            sumWin += fT[b0][b1] - fT[a0][a1];
+            n0w[w] = b0; n1w[w] = b1;
+            float dp = penT[idx] - penT[old];
+            gpen[g] += dp; sumPen += dp;
+        }
+        cid[g][w] = (int16_t)idx;
+    };
     // 2 枚目標の制約: t3 は (pZ ∉ supp X) or (pX ∉ supp Z)、t4 は (pZ ∉ supp Y) or (pY ∉ supp Z)
     // 選択肢 A: 下の紙の pZ を穴にする / B: Z の p下 を穴にする。4 通りの最小の追加コスト
     auto extraOf = [&](int g, int* bestOpt) {
@@ -1906,11 +1952,10 @@ vector<PaperDef> designGroup() {
         if (bestOpt) *bestOpt = bo;
         return best;
     };
+    auto setEx = [&](int g, float v) { float d = v - gex[g]; sumG += d; sumEx += d; gex[g] = v; };
     auto fullGroup = [&](int g) {
-        float s = 0;
-        for (int w = 0; w < N; w++) { cc[g][w] = cellC[cellOf(g, w, 0)]; s += cc[g][w]; }
-        gsum[g] = s;
-        gex[g] = extraOf(g, nullptr);
+        for (int w = 0; w < N; w++) setCell(g, w, cellOf(g, w, 0));
+        setEx(g, extraOf(g, nullptr));
     };
     for (int g = 0; g < G; g++) fullGroup(g);
     int cntR[N], hasC[N][2];
@@ -1920,10 +1965,10 @@ vector<PaperDef> designGroup() {
     int missing = 0;
     for (int r = GS; r < N; r++) missing += (hasC[r][0] == 0) + (hasC[r][1] == 0);
     double KAP = envd("AHC_GKAPPA", 1.25), WMISS = envd("AHC_WMISS", 30.0);
-    double sumG = 0, expo = 0;
-    for (int g = 0; g < G; g++) sumG += gsum[g] + gex[g];
+    double expo = 0;
     for (int r = 0; r < N; r++) expo += cntR[r] * (cntR[r] - 1);
-    auto objv = [&]() { return sumG + KAP * expo + WMISS * missing; };
+    auto flipPart = [&]() { return NEWC ? sumWin + sumPen + sumEx : sumG; };
+    auto objv = [&]() { return flipPart() + KAP * expo + WMISS * missing; };
     double curv = objv();
     // 増分更新の補助: グループの印
     vector<int> stampG(G, 0); int stampId = 0;
@@ -1935,7 +1980,6 @@ vector<PaperDef> designGroup() {
     auto moveRank = [&](int k, int nr) {
         int g = k / 3, r0 = rk[k];
         int c0 = colAtPark(k);
-        sumG -= gsum[g] + gex[g];
         expo -= cntR[r0] * (cntR[r0] - 1) + (nr != r0 ? cntR[nr] * (cntR[nr] - 1) : 0);
         missing -= (hasC[r0][0] == 0) + (hasC[r0][1] == 0) + (nr != r0 ? (hasC[nr][0] == 0) + (hasC[nr][1] == 0) : 0);
         cntR[r0]--; hasC[r0][c0]--;
@@ -1946,11 +1990,8 @@ vector<PaperDef> designGroup() {
         expo += cntR[r0] * (cntR[r0] - 1) + (nr != r0 ? cntR[nr] * (cntR[nr] - 1) : 0);
         missing += (hasC[r0][0] == 0) + (hasC[r0][1] == 0) + (nr != r0 ? (hasC[nr][0] == 0) + (hasC[nr][1] == 0) : 0);
         int lo = min(r0, nr), hi = max(r0, nr);
-        float s = gsum[g];
-        for (int r = lo; r <= hi; r++) { int w = wr[r]; float v = cellC[cellOf(g, w, 0)]; s += v - cc[g][w]; cc[g][w] = v; }
-        gsum[g] = s;
-        gex[g] = extraOf(g, nullptr);
-        sumG += gsum[g] + gex[g];
+        for (int r = lo; r <= hi; r++) { int w = wr[r]; setCell(g, w, cellOf(g, w, 0)); }
+        setEx(g, extraOf(g, nullptr));
     };
     // 深い rank a<b の窓を入れ替え
     auto swapWin = [&](int a, int b2) {
@@ -1967,19 +2008,14 @@ vector<PaperDef> designGroup() {
         stampId++;
         touched.clear();
         for (int r = a; r <= b2; r++) for (int k : mem[r]) { int g = k / 3; if (stampG[g] != stampId) { stampG[g] = stampId; touched.push_back(g); } }
-        for (int g : touched) {
-            float va = cellC[cellOf(g, wa, 0)], vb = cellC[cellOf(g, wb, 0)];
-            float dd = va - cc[g][wa] + vb - cc[g][wb];
-            gsum[g] += dd; sumG += dd;
-            cc[g][wa] = va; cc[g][wb] = vb;
-        }
+        for (int g : touched) { setCell(g, wa, cellOf(g, wa, 0)); setCell(g, wb, cellOf(g, wb, 0)); }
         // 制約項は駐車窓のセルだけに依存 → rank a, b に紙を持つグループだけ再計算
         stampId++;
         for (int r : {a, b2}) for (int k : mem[r]) {
             int g = k / 3;
             if (stampG[g] == stampId) continue;
             stampG[g] = stampId;
-            sumG -= gex[g]; gex[g] = extraOf(g, nullptr); sumG += gex[g];
+            setEx(g, extraOf(g, nullptr));
         }
     };
     // 2 つの位置 (グループ, 役) の目標を入れ替え
@@ -1991,8 +2027,8 @@ vector<PaperDef> designGroup() {
         swap(grp[ga][ra], grp[gb][rb]);
         setPat(ga); if (gb != ga) setPat(gb);
         for (int i = 0; i < nk; i++) { int r = rk[ks[i]]; missing -= (hasC[r][0] == 0) + (hasC[r][1] == 0); hasC[r][colAtPark(ks[i])]++; missing += (hasC[r][0] == 0) + (hasC[r][1] == 0); }
-        sumG -= gsum[ga] + gex[ga]; fullGroup(ga); sumG += gsum[ga] + gex[ga];
-        if (gb != ga) { sumG -= gsum[gb] + gex[gb]; fullGroup(gb); sumG += gsum[gb] + gex[gb]; }
+        fullGroup(ga);
+        if (gb != ga) fullGroup(gb);
     };
     // グループ g の全窓のセルコストの和をビット演算で (表と同じ値)。z=1 が可能なら常に最適:
     //   z=1 (Z が使え c3==c4): 未被覆は X, Y が使えない窓だけ → 0.5(!ax) + 0.5(!ay)
@@ -2080,16 +2116,82 @@ vector<PaperDef> designGroup() {
         return d + WMISS * (m1 - m0);
     };
     // 紙 k を rank nr へ動かしたときのグループ g の (セル + 制約) の変化量。状態は変えない (一時的に書き換えて戻す)
-    static float ccBuf[64];
-    auto deltaGroup = [&](int k, int nr) -> double {
+    // 一時的に適用 (記録を残す) → 戻す。2 枚の rank 交換では 1 枚目を適用したまま 2 枚目を評価する (窓の n0/n1 が共有されるため)
+    struct TLog { int g, w, idx; };
+    static TLog tlog[512]; int ntlog = 0;
+    struct TEx { int g; float v; };
+    static TEx texl[8]; int ntex = 0;
+    struct TRk { int k, r; };
+    static TRk trk[4]; int ntrk = 0;
+    auto tempMove = [&](int k, int nr) -> double {
+        double before = flipPart();
+        int g = k / 3, r0 = rk[k];
+        int lo = min(r0, nr), hi = max(r0, nr);
+        trk[ntrk++] = {k, r0};
+        rk[k] = nr;
+        for (int r = lo; r <= hi; r++) { int w = wr[r]; tlog[ntlog++] = {g, w, cid[g][w]}; setCell(g, w, cellOf(g, w, 0)); }
+        texl[ntex++] = {g, gex[g]};
+        setEx(g, extraOf(g, nullptr));
+        return flipPart() - before;
+    };
+    auto undoTemp = [&]() {
+        while (ntex > 0) { ntex--; setEx(texl[ntex].g, texl[ntex].v); }
+        while (ntlog > 0) { ntlog--; setCell(tlog[ntlog].g, tlog[ntlog].w, tlog[ntlog].idx); }
+        while (ntrk > 0) { ntrk--; rk[trk[ntrk].k] = trk[ntrk].r; }
+    };
+    auto deltaGroup = [&](int k, int nr) -> double { double d = tempMove(k, nr); undoTemp(); return d; };
+    // 書き込みなしの差分 (rank を一時的に変えるだけ)。窓ごとの n0/n1 の変化を貯めて最後にまとめて f を評価する
+    static int dn0[64], dn1[64], twin[128]; static bool inTw[64]; int ntw = 0;
+    memset(inTw, 0, sizeof(inTw)); memset(dn0, 0, sizeof(dn0)); memset(dn1, 0, sizeof(dn1));
+    double dPenAcc = 0, dOldAcc = 0;
+    auto extraOfH = [&](int g) {
+        int pX = wr[rk[3 * g]], pY = wr[rk[3 * g + 1]], pZ = wr[rk[3 * g + 2]];
+        float best = 1e9;
+        for (int opt = 0; opt < 4; opt++) {
+            int ws[4], fbs[4], nw = 0;
+            auto add = [&](int w, int f) {
+                for (int i = 0; i < nw; i++) if (ws[i] == w) { fbs[i] |= f; return; }
+                ws[nw] = w; fbs[nw] = f; nw++;
+            };
+            if (opt & 1) add(pX, 4); else add(pZ, 1);
+            if (opt & 2) add(pY, 4); else add(pZ, 2);
+            float d = 0;
+            for (int i = 0; i < nw; i++) d += cellC[cellOf(g, ws[i], fbs[i])] - cellC[cellOf(g, ws[i], 0)];
+            best = min(best, d);
+        }
+        return best;
+    };
+    auto accMove = [&](int k, int nr) {  // 紙 k を nr へ動かしたときのセル変化を貯める (rank は戻す)。戻り値は制約項の変化
         int g = k / 3, r0 = rk[k];
         int lo = min(r0, nr), hi = max(r0, nr);
         rk[k] = nr;
-        double d = 0;
-        for (int r = lo; r <= hi; r++) { int w = wr[r]; ccBuf[r - lo] = cc[g][w]; float v = cellC[cellOf(g, w, 0)]; d += v - cc[g][w]; cc[g][w] = v; }
-        d += extraOf(g, nullptr) - gex[g];
-        for (int r = lo; r <= hi; r++) cc[g][wr[r]] = ccBuf[r - lo];
+        for (int r = lo; r <= hi; r++) {
+            int w = wr[r], idx = cellOf(g, w, 0);
+            if (!NEWC) { dOldAcc += cellC[idx] - cc[g][w]; continue; }
+            int old = cid[g][w];
+            if (idx == old) continue;
+            dOldAcc += cellC[idx] - cellC[old];
+            {
+                dPenAcc += penT[idx] - penT[old];
+                dn0[w] += u0t[idx] - u0t[old]; dn1[w] += u1t[idx] - u1t[old];
+                if (!inTw[w]) { inTw[w] = true; twin[ntw++] = w; }
+            }
+        }
+        double dex = extraOfH(g) - gex[g];
         rk[k] = r0;
+        return dex;
+    };
+    auto accFinish = [&]() -> double {  // 貯めた変化の評価値 (フリップ部) を返して片付ける
+        double d;
+        if (NEWC) {
+            d = dPenAcc;
+            for (int i = 0; i < ntw; i++) {
+                int w = twin[i];
+                d += fT[n0w[w] + dn0[w]][n1w[w] + dn1[w]] - fT[n0w[w]][n1w[w]];
+                dn0[w] = dn1[w] = 0; inTw[w] = false;
+            }
+        } else d = dOldAcc;
+        ntw = 0; dPenAcc = 0; dOldAcc = 0;
         return d;
     };
     auto missOf = [&](int r, int h0, int h1) { return (h0 == 0) + (h1 == 0); };
@@ -2125,7 +2227,7 @@ vector<PaperDef> designGroup() {
         } else if ((int)rr < PSW + TSW) {
             int ga = rg.u32() % G, gb = rg.u32() % G, ra = rg.u32() % 4, rb = rg.u32() % 4;
             if (ga == gb && ra == rb) continue;
-            if (EVAL1) {
+            if (EVAL1 && !NEWC) {
                 double nv = curv + deltaSwapT(ga, ra, gb, rb);
                 if (nv <= thr) { swapTargets(ga, ra, gb, rb); curv = objv(); }
             } else {
@@ -2146,7 +2248,8 @@ vector<PaperDef> designGroup() {
                 int h00 = hasC[r0][0] - (c0 == 0), h01 = hasC[r0][1] - (c0 == 1);
                 int h10 = hasC[nr][0] + (c1 == 0), h11 = hasC[nr][1] + (c1 == 1);
                 int dmiss = missOf(r0, h00, h01) + missOf(nr, h10, h11) - missOf(r0, hasC[r0][0], hasC[r0][1]) - missOf(nr, hasC[nr][0], hasC[nr][1]);
-                double nv = curv + deltaGroup(k, nr) + KAP * dex + WMISS * dmiss;
+                double dg = accMove(k, nr); dg += accFinish();
+                double nv = curv + dg + KAP * dex + WMISS * dmiss;
                 if (nv <= thr) { moveRank(k, nr); curv = objv(); }
             } else {
                 moveRank(k, nr);
@@ -2165,7 +2268,8 @@ vector<PaperDef> designGroup() {
                 int h10 = hasC[r1][0] - (ca1 == 0) + (cb2 == 0), h11 = hasC[r1][1] - (ca1 == 1) + (cb2 == 1);
                 int h20 = hasC[r2][0] - (ca2 == 0) + (cb1 == 0), h21 = hasC[r2][1] - (ca2 == 1) + (cb1 == 1);
                 int dmiss = missOf(r1, h10, h11) + missOf(r2, h20, h21) - missOf(r1, hasC[r1][0], hasC[r1][1]) - missOf(r2, hasC[r2][0], hasC[r2][1]);
-                double nv = curv + deltaGroup(k1, r2) + deltaGroup(k2, r1) + WMISS * dmiss;
+                double dg = accMove(k1, r2) + accMove(k2, r1); dg += accFinish();
+                double nv = curv + dg + WMISS * dmiss;
                 if (nv <= thr) { moveRank(k1, r2); moveRank(k2, r1); curv = objv(); }
             } else {
                 moveRank(k1, r2); moveRank(k2, r1);
@@ -2225,12 +2329,20 @@ vector<PaperDef> designGroup() {
     }
     // 検算
     {
-        double s2 = 0;
-        for (int g = 0; g < G; g++) { fullGroup(g); s2 += gsum[g] + gex[g]; }
-        if (getenv("AHC_DBG")) cerr << "G7 SA incr=" << sumG << " full=" << s2 << endl;
-        sumG = s2;
+        double f0 = flipPart(), g0 = sumG;
+        // 一から数え直す
+        for (int g = 0; g < G; g++) { for (int w = 0; w < N; w++) { cid[g][w] = (int16_t)ZIDX; cc[g][w] = 0; } gsum[g] = 0; gex[g] = 0; gpen[g] = 0; }
+        memset(n0w, 0, sizeof(n0w)); memset(n1w, 0, sizeof(n1w));
+        sumG = sumWin = sumPen = sumEx = 0;
+        for (int g = 0; g < G; g++) fullGroup(g);
+        if (getenv("AHC_DBG")) cerr << "G7 SA incr=" << g0 << " full=" << sumG << " flipPart incr=" << f0 << " full=" << flipPart() << " sumWin=" << sumWin << endl;
     }
-    deskFlips = sumG / P_; deskExpo = expo / P_; deskMissing = missing;
+    deskFlips = (NEWC ? sumWin + sumPen + sumEx : sumG) / P_; deskExpo = expo / P_; deskMissing = missing;
+    if (getenv("AHC_DBGN")) {
+        cerr << "G7 uncovered n0/n1 by rank:";
+        for (int r = GS; r < N; r++) cerr << " " << r << ":" << n0w[wr[r]] << "/" << n1w[wr[r]] << "(" << cntR[r] << ")";
+        cerr << endl;
+    }
     // ---------- 3) 紙の生成 ----------
     // グループごとに制約の選択肢を適用し、窓ごとに (x,y,z) を決める
     vector<u64> sup(NPp, 0), col(NPp, 0);
@@ -2298,6 +2410,7 @@ vector<PaperDef> designGroup() {
 //    2 枚: (a) 下を一番上 → 上を露出して一番上 / (b) 上を一番上 → 下を露出して d=1 / (c) 下を上の駐車 rank より深く仮置き
 // 4. Phase B  5. 反転
 int CHECKVIS = 0; long long statInvis = 0, statUncover = 0;
+int N5I = 0; int lastNeed[64]; long long statN5iTot = 0, statN5iMis = 0, statN5iFlipNeed = 0, statN5iPred = 0, statN5iEndTot = 0, statN5iEndMis = 0;
 long long statGA = 0, statGB = 0, statGC = 0, statGFail = 0, statGMainExp = 0, statGMainMoves = 0, statGRem = 0;
 vector<pair<int, int>> solveGroup(u64 T, int b) {
     State s = cur;
@@ -2375,6 +2488,22 @@ vector<pair<int, int>> solveGroup(u64 T, int b) {
     };
     for (int q : ML) if (painted[q] && (s.pos[q] > 1 || !topMask(s, q))) { if (uncover(q)) reinsert(q); }
     for (int q : ML) covM |= supp[q];
+    // N5i: 主に覆われない深い窓で、区間の一番上の色が「最後にその窓を必要とした注文の色」と違う頻度
+    auto regionTopColor = [&](int w) -> int {
+        int best = -1, bp = 1000;
+        for (uint8_t x : column_[w]) if (anchorWin[x] == w && !painted[x] && s.pos[x] < bp) { bp = s.pos[x]; best = x; }
+        return best < 0 ? -1 : colorAt(best, w);
+    };
+    if (N5I) {
+        for (int w = 0; w < N; w++) {
+            if (rankOfWin[w] < G7::GS || (covM >> w & 1) || lastNeed[w] < 0) continue;
+            int c = regionTopColor(w);
+            statN5iTot++;
+            if (c != lastNeed[w]) statN5iMis++;
+            if (c != (int)((T >> w) & 1)) statN5iFlipNeed++;
+            if (lastNeed[w] != (int)((T >> w) & 1)) statN5iPred++;
+        }
+    }
     u64 avoidW = 0;  // 露出が必要な主の紙の駐車窓
     for (int q : ML) if (!painted[q]) avoidW |= 1ULL << anchorWin[q];
     auto avoidOK = [&](int j, int t) { return !(avoidW >> j & 1) || isHome(t) || (anchorWin[t] == j && inML(t) && !painted[t]); };
@@ -2671,6 +2800,15 @@ vector<pair<int, int>> solveGroup(u64 T, int b) {
         statFail++;
         if (getenv("AHC_DBG")) cerr << "group policy failed role=" << G7::roleOf[b] << " bad=" << __builtin_popcountll(s.disp ^ T) << endl;
     }
+    if (N5I) {
+        for (int w = 0; w < N; w++) {
+            if (rankOfWin[w] < G7::GS || (covM >> w & 1)) continue;
+            lastNeed[w] = (int)((T >> w) & 1);
+            int c = regionTopColor(w);
+            statN5iEndTot++;
+            if (c != lastNeed[w]) statN5iEndMis++;
+        }
+    }
     if (DBG_TRACE) {
         cerr << "TR rem=" << opsRem << " A=" << (opsA - opsRem) << " main=" << (opsMain - opsA)
              << " B=" << (opsB - opsMain) << " flips=" << (ops.size() - opsB) << " tot=" << ops.size() << " role=" << G7::roleOf[b]
@@ -2804,6 +2942,8 @@ int main() {
     PLAN = (int)envd("AHC_PLAN", 1);
     GROUP = (int)envd("AHC_GROUP", 1);
     CHECKVIS = (int)envd("AHC_CHECKVIS", 1);
+    N5I = (int)envd("AHC_N5I", 0);
+    for (int w = 0; w < 64; w++) lastNeed[w] = -1;
     PHASEA = (int)envd("AHC_PHASEA", 1);
     L2MAX = (int)envd("AHC_L2MAX", 6);
     LAZY = (int)envd("AHC_LAZY", 1);
@@ -3018,6 +3158,8 @@ int main() {
          << " prem/order=" << (double)statPrem / R_ << " L2/order=" << (double)statL2 / R_ << " L2gain/use=" << (double)statL2Gain / max(1LL, statL2) << " L2exp/order=" << (double)statL2Exp / R_
          << " L2A/order=" << (double)statL2A / R_ << " L2B/order=" << (double)statL2B / R_ << " float/order=" << (double)statFloat / R_
          << " repos/order=" << (double)statRepos / R_ << " reposGain/use=" << (double)statReposGain / max(1LL, statRepos)
+         << " n5iMis=" << (double)statN5iMis / max(1LL, statN5iTot) << " n5iFlipNeed=" << (double)statN5iFlipNeed / max(1LL, statN5iTot)
+         << " n5iPred=" << (double)statN5iPred / max(1LL, statN5iTot) << " n5iEndMis=" << (double)statN5iEndMis / max(1LL, statN5iEndTot) << " n5iPerOrder=" << (double)statN5iTot / R_
          << " invis=" << statInvis << " uncover=" << statUncover << " gA=" << statGA << " gB=" << statGB << " gC=" << statGC << " gFail=" << statGFail << " gMainExp/order=" << (double)statGMainExp / R_
          << " gMainMoves/order=" << (double)statGMainMoves / R_ << " gRem/order=" << (double)statGRem / R_
          << " fixPure/order=" << (double)statFixPure / R_ << " fixDeep/order=" << (double)statFixDeep / R_ << " flipPure/order=" << (double)statFlipPure / R_ << " flipDeep/order=" << (double)statFlipDeep / R_ << " pair/order=" << (double)statPair / R_ << " lbHit=" << statLbHit << " lbLoss=" << statLbLoss << " lbLossV=" << statLbLossV
