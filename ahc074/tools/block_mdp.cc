@@ -193,13 +193,13 @@ int main(int argc, char** argv) {
                 if ((int)D.pat.size() < m) D.pat.push_back(s);
             }
         while ((int)D.pat.size() < m) D.pat.push_back(T[rng() % T.size()]);
-        double cur = evaluate(D).lambda, best = cur;
+        double cur = evaluate(D, 200, 1e-6).lambda, best = cur;
         Design B = D;
         fprintf(stderr, "init %.6f | %s\n", cur, show(D).c_str());
         for (int it = 0; it < iters; it++) {
             Design E = D;
             E.pat[rng() % m] = T[rng() % T.size()];
-            double v = evaluate(E).lambda;
+            double v = evaluate(E, 200, 1e-6).lambda;
             double temp = 0.05 * (1.0 - (double)it / iters) + 1e-6;
             if (v <= cur || exp((cur - v) / temp) > uniform_real_distribution<double>(0, 1)(rng)) {
                 D = E;
