@@ -14,6 +14,7 @@ oj submit は問題ページのパースに失敗することがある (AHC074: 
 言語 ID (2026-10 時点): 6017 = C++23 (GCC 15.2.0), 6116 = C++23 (Clang 21.1.0), 6088 = Rust 1.89.0
 """
 import argparse
+import time
 import datetime
 import html
 import json
@@ -22,6 +23,7 @@ import re
 import sys
 
 import bs4
+import requests
 from onlinejudge.utils import default_cookie_path
 from onlinejudge_command.utils import new_session_with_our_user_agent
 
@@ -84,7 +86,11 @@ def cmd_submit(sess, a):
     if "/submissions/me" in r.url:
         print("submitted:", r.url)
         a.n = 1
-        cmd_status(sess, a)
+        try:
+            time.sleep(5)  # 提出直後の確認は 429 (アクセス過多) になりやすい
+            cmd_status(sess, a)
+        except requests.exceptions.HTTPError as e:
+            print("提出は送信済み。状況の確認は 429 などで失敗:", e)
     else:
         alerts = [x.get_text(" ", strip=True) for x in bs4.BeautifulSoup(r.text, "html.parser").select(".alert")]
         sys.exit("submit failed (rate limit / 30分間隔 / Turnstile?): %s" % " / ".join(alerts))
