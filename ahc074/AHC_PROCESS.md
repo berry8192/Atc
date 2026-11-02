@@ -170,3 +170,4 @@
   サブエージェント運用: 報告を受け取った後に同じ報告を繰り返す（裏の作業待ち）エージェントは TaskStop で止める
 - 2026-10-31 (AHC074): 報告は平易な言葉で（造語は初出で説明、用語集を DESIGN.md §0 に）。ランダム枝探索（pick_node.py, RANDOM_WALK.md）を追加。
   報告は区切りごとにまとめて行う（人間の指示）
+- 2026-11-02 (AHC074): AtCoder の判定機はスレッドが並列に走らない（コードテストで 2/4/8 スレッドが 2/4/8 倍の壁時計）。同じ計算が手元の約 1.36 倍遅い。時間で決める探索の A/B は手元の速さで測っているので、1 反復を遅くする変更は割り引いて見る。確かめるにはコードテスト（/contests/<c>/custom_test/submit/json に data.LanguageId・sourceCode・input・csrf_token を POST、/custom_test/json?reload=true で結果）
