@@ -1,0 +1,4 @@
+yl wsh35 1 8 1 16 3.2e7 9.1e6 AHC_WSH=3.5
+yl w3t 1 8 1 16 2.6e7 9.1e6 AHC_WSH=3
+yl w3sb0 1 8 1 16 3.2e7 9.1e6 AHC_WSH=3 AHC_SHB1=0
+yl gk150 1 8 1 16 3.2e7 9.1e6 AHC_GKAPPA=1.5

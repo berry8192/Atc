@@ -1,0 +1,5 @@
+yl wsh4 1 8 1 16 3.2e7 9.1e6 AHC_WSH=4
+yl wsh3 1 8 1 16 3.2e7 9.1e6 AHC_WSH=3
+yl fxw3 1 8 1 16 3.2e7 9.1e6 AHC_FXW=3
+yl fxw6 1 8 1 16 3.2e7 9.1e6 AHC_FXW=6
+yl gk150 1 8 1 16 3.2e7 9.1e6 AHC_GKAPPA=1.5
