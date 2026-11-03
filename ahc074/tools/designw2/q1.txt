@@ -1,0 +1,7 @@
+yo gk100 1 8 1 16 3.2e7 9.1e6 AHC_GKAPPA=1.0
+yo gk150 1 8 1 16 3.2e7 9.1e6 AHC_GKAPPA=1.5
+yo kadj05 1 8 1 16 3.2e7 9.1e6 AHC_KADJ=0.5
+yo kadj2 1 8 1 16 3.2e7 9.1e6 AHC_KADJ=2
+yo unc04 1 8 1 16 3.2e7 9.1e6 AHC_UNC=0.4
+yo unc06 1 8 1 16 3.2e7 9.1e6 AHC_UNC=0.6
+yo gk175 1 8 1 16 3.2e7 9.1e6 AHC_GKAPPA=1.75

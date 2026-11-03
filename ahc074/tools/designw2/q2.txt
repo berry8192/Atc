@@ -1,0 +1,9 @@
+yo wsh25 1 8 1 16 3.2e7 9.1e6 AHC_WSH=2.5
+yo wsh35 1 8 1 16 3.2e7 9.1e6 AHC_WSH=3.5
+yo fxw3 1 8 1 16 3.2e7 9.1e6 AHC_FXW=3
+yo fxw6 1 8 1 16 3.2e7 9.1e6 AHC_FXW=6
+yo sb05 1 8 1 16 3.2e7 9.1e6 AHC_SHB1=0.5
+yo sb0 1 8 1 16 3.2e7 9.1e6 AHC_SHB1=0
+yo pf0 1 8 1 16 3.2e7 9.1e6 AHC_PFAST=0
+yo sb0 9 16 1 16 3.2e7 9.1e6 AHC_SHB1=0
+yo sbm05 1 8 1 16 3.2e7 9.1e6 AHC_SHB1=-0.5
