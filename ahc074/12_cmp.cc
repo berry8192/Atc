@@ -49,6 +49,54 @@ static void consFor(int t, int s, int* adj) {
         else adj[cv[f]] |= 1 << cu[f];
     }
 }
+static void consMask(int t, u64 d, int* adj) {
+    for (int c = 0; c < C; c++) adj[c] = 0;
+    d &= frontMask;
+    while (d) {
+        int b = __builtin_ctzll(d); d &= d - 1;
+        int f = fidx[b];
+        if (A[t] >> b & 1) adj[cu[f]] |= 1 << cv[f];
+        else adj[cv[f]] |= 1 << cu[f];
+    }
+}
+static bool acyc(const int* adj);
+// どの並びでも破られる制約の最小数（比べる紙の部分集合の DP）
+static int minFAS(const int* adj) {
+    static int dp[1 << 8];
+    int full = (1 << C) - 1;
+    for (int m = 0; m <= full; m++) dp[m] = 1 << 20;
+    dp[0] = 0;
+    for (int m = 0; m < full; m++) {
+        if (dp[m] >= (1 << 20)) continue;
+        for (int v = 0; v < C; v++) if (!(m >> v & 1)) {
+            int c = dp[m] + __builtin_popcount(adj[v] & m);
+            if (c < dp[m | 1 << v]) dp[m | 1 << v] = c;
+        }
+    }
+    return dp[full];
+}
+static double linPen(const int* adj) {
+    // 制約を満たす並べ方の数 L。点は WE × log2(C! / L)（L が多いほど並べ替えが少なくて済む）
+    static double f[1 << 8];
+    int full = (1 << C) - 1, pred[8] = {0};
+    for (int x = 0; x < C; x++) for (int y = 0; y < C; y++) if (adj[x] >> y & 1) pred[y] |= 1 << x;
+    for (int m = 0; m <= full; m++) f[m] = 0;
+    f[0] = 1;
+    for (int m = 0; m < full; m++) {
+        if (f[m] == 0) continue;
+        for (int v = 0; v < C; v++) if (!(m >> v & 1) && (pred[v] & ~m) == 0) f[m | 1 << v] += f[m];
+    }
+    double tot = 1; for (int i = 2; i <= C; i++) tot *= i;
+    return f[full] > 0 ? log2(tot / f[full]) : 0;
+}
+static int pairFAS(int a, int b) { int adj[8]; consFor(a, b, adj); return minFAS(adj); }
+static bool groupOK(const int* m, int n) {
+    u64 d = 0;
+    for (int i = 1; i < n; i++) d |= A[m[0]] ^ A[m[i]];
+    int adj[8];
+    for (int i = 0; i < n; i++) { consMask(m[i], d, adj); if (!acyc(adj)) return false; }
+    return true;
+}
 static bool acyc(const int* adj) {
     int inc[8] = {0};
     for (int x = 0; x < C; x++)
@@ -67,7 +115,9 @@ static bool pairOK(int a, int b) {
     consFor(a, b, adj);
     return acyc(adj);
 }
-static int GRADED = 0, TARGETED = 1;
+static int GRADED = 0, TARGETED = 1, ADAPTC = 1;
+static double WE = 0;
+static double pairLx(int a, int b) { if (WE == 0) return 0; int adj[8]; consFor(a, b, adj); if (!acyc(adj)) return 0; return WE * linPen(adj); }
 static int pairPen(int a, int b) {
     int adj[8];
     consFor(a, b, adj);
@@ -148,22 +198,26 @@ int paperOf[P], partnerOf[P];
 int tadj[P][8];   // 2 目標用の紙で出す目標の制約
 
 // 設計用の紙
-struct DPaper { int t1, t2, u; };
+struct DPaper { int t1, t2, u; int t3; u64 dm; };
+vector<array<int, 3>> triples;
+u64 gdiff[P];
 vector<DPaper> dp;
 vector<int> bundleOf;  // dp の紙 → rank
 
 double ALPHA, DIGW;
+int DIGMODEL = 0;
 
 static double bundleCost(const vector<int>& mem, int i) {
     double c = 0;
     int has[2] = {0, 0};
     for (int k : mem) {
         const DPaper& p = dp[k];
-        int holes = p.t2 >= 0 ? pc((A[p.t1] ^ A[p.t2]) & rankBefore[i]) : 0;
+        int holes = pc(p.dm & rankBefore[i]);
         c += p.u * ALPHA * ((H - 1 - i) + holes);
         has[A[p.t1] >> hb[i] & 1] = 1;
         double e = 0;
-        for (int l : mem) if (l != k) e += (double)dp[l].u / (p.u + dp[l].u);
+        if (DIGMODEL == 1) { for (int l : mem) if (l != k) e += dp[l].u > p.u ? 1.0 : (dp[l].u == p.u ? 0.5 : 0.0); }
+        else for (int l : mem) if (l != k) e += (double)dp[l].u / (p.u + dp[l].u);
         c += p.u * DIGW * e;
     }
     if (mem.size() > 0 && (!has[0] || !has[1])) c += 1000;
@@ -172,17 +226,18 @@ static double bundleCost(const vector<int>& mem, int i) {
 }
 static bool feasible(int k, int i) {
     const DPaper& p = dp[k];
-    if (p.t2 < 0) return true;
-    return ((A[p.t1] ^ A[p.t2]) >> hb[i] & 1) == 0;
+    return (p.dm >> hb[i] & 1) == 0;
 }
 
 static void design() {
-    C = envi("A_C", 7);
-    GRADED = envi("A_GRADED", 0); TARGETED = envi("A_TARGETED", 1);
-    F = envi("A_F", 37);
+    C = envi("A_C", 6);
+    GRADED = envi("A_GRADED", 0); TARGETED = envi("A_TARGETED", 1); ADAPTC = envi("A_ADAPTC", 1);
+    WE = envd("A_WE", 0.0);
+    F = envi("A_F", 36);
     H = N - F;
     ALPHA = envd("A_ALPHA", 0.55);
     DIGW = envd("A_DIGW", 1.0);
+    DIGMODEL = envi("A_DIGMODEL", 0);
     NP = P - (K - C);
     // 1. ビットの分け方（今は乱数）
     vector<int> bits(N);
@@ -226,13 +281,18 @@ static void design() {
     int got = 0;
     {
         vector<char> cyc(P, 0);
-        for (int t = 0; t < P; t++) if (mate[t] >= 0) cyc[t] = pairPen(t, mate[t]);
-        auto fullc = [&](int a, int b) -> double { return pcost(a, b) + cyc[a] * BIG; };
+        vector<double> lx(P, 0);
+        for (int t = 0; t < P; t++) if (mate[t] >= 0) { cyc[t] = pairPen(t, mate[t]); lx[t] = pairLx(t, mate[t]); }
+        auto fullc = [&](int a, int b) -> double { return pcost(a, b) + cyc[a] * BIG + lx[a]; };
         double tl = envd("A_MTL", 0.9), t0 = elapsed();
         double T1 = envd("A_MT0", 3.0), T2 = envd("A_MT1", 0.02);
-        long it = 0;
+        long it = 0, itBase = 0;
+        double itLen = envd("A_MIT", 1000000);
+        int ITERMODE = envi("A_ITERMODE", 1);
+        double MHARD = envd("A_MHARD", 1.4);
         double tnow = 0, temp = T1;
-        int round = 0;
+        int round = 0, switched = 0;
+        int SWTH = envi("A_SWTH", 1);
         vector<int> singles;
         for (int t = 0; t < P; t++) if (mate[t] < 0) singles.push_back(t);
         vector<int> plist;  // 組の小さい方
@@ -240,12 +300,28 @@ static void design() {
         rebuild();
         while (true) {
             if ((it & 127) == 0) {
-                tnow = (elapsed() - t0) / tl;
-                if (tnow >= 1) {
+                // 回数で区切る（並列で測っても同じ結果になるように）。時間は安全のための上限だけ
+                tnow = ITERMODE ? (double)(it - itBase) / itLen : (elapsed() - t0) / tl;
+                if (tnow >= 1 || elapsed() > MHARD) {
                     int nb = 0;
                     for (int t = 0; t < P; t++) if (mate[t] > t && cyc[t]) nb++;
-                    if (nb == 0 || elapsed() > envd("A_MCAP", 1.2) || round >= 12) break;
+                    if (nb == 0 || elapsed() > MHARD || round >= 12) break;
+                    if (!switched && ADAPTC && nb > SWTH && C < 7) {
+                        // 輪が多く残った: 比べる紙を 1 枚足して（ビットはまだ持たない）、組を 1 つ足して続ける
+                        switched = 1; C++; NP++;
+                        double bc = 1e18; int ex = -1, ey = -1;
+                        for (int e : singles) for (int g : singles) if (e < g) { double c = pcost(e, g); if (c < bc) { bc = c; ex = e; ey = g; } }
+                        mate[ex] = ey; mate[ey] = ex;
+                        cyc[ex] = cyc[ey] = pairPen(ex, ey); lx[ex] = lx[ey] = pairLx(ex, ey);
+                        singles.erase(find(singles.begin(), singles.end(), ex));
+                        singles.erase(find(singles.begin(), singles.end(), ey));
+                        rebuild();
+                        itBase = it; itLen = envd("A_SWIT", 400000); T1 = 1.0; tnow = 0;
+                        if (getenv("A_DBG")) fprintf(stderr, "switch to C=%d (cyclic %d)\n", C, nb);
+                        continue;
+                    }
                     round++; t0 = elapsed(); tl = 0.15; T1 = 0.6;  // 輪が残ったので少し続ける
+                    itBase = it; itLen = envd("A_MIT2", 120000);
                     tnow = 0;
                 }
                 temp = T1 * pow(T2 / T1, tnow);
@@ -275,13 +351,13 @@ static void design() {
                 if (nv >= nu) nv++;
                 if (nu == ou && nv == ov) continue;
                 double before = 0, after = 0;
-                static int aff[256]; static char nc[256]; int na = 0;
-                for (int a : plist) if (((A[a] ^ A[mate[a]]) >> b) & 1) { aff[na++] = a; before += cyc[a] * BIG; }
+                static int aff[256]; static char nc[256]; static double nl[256]; int na = 0;
+                for (int a : plist) if (((A[a] ^ A[mate[a]]) >> b) & 1) { aff[na++] = a; before += cyc[a] * BIG + lx[a]; }
                 cu[f] = nu; cv[f] = nv;
-                for (int i = 0; i < na; i++) { nc[i] = pairPen(aff[i], mate[aff[i]]); after += nc[i] * BIG; }
+                for (int i = 0; i < na; i++) { nc[i] = pairPen(aff[i], mate[aff[i]]); nl[i] = pairLx(aff[i], mate[aff[i]]); after += nc[i] * BIG + nl[i]; }
                 double dlt = after - before;
                 if (!(dlt <= 0 || rng.uni() < exp(-dlt / temp))) { cu[f] = ou; cv[f] = ov; }
-                else for (int i = 0; i < na; i++) { cyc[aff[i]] = nc[i]; cyc[mate[aff[i]]] = nc[i]; }
+                else for (int i = 0; i < na; i++) { cyc[aff[i]] = nc[i]; cyc[mate[aff[i]]] = nc[i]; lx[aff[i]] = lx[mate[aff[i]]] = nl[i]; }
             } else if (mvk < 8) {
                 // 2 組の相方を入れ替える
                 if (plist.size() < 2) continue;
@@ -294,11 +370,13 @@ static void design() {
                 double p1 = pcost(x1, y1) + pcost(x2, y2);
                 if (p1 - cur > temp * 8) continue;
                 int c1 = pairPen(x1, y1), c2 = pairPen(x2, y2);
-                double nw = p1 + (c1 + c2) * BIG;
+                double l1 = pairLx(x1, y1), l2 = pairLx(x2, y2);
+                double nw = p1 + (c1 + c2) * BIG + l1 + l2;
                 double dlt = nw - cur;
                 if (dlt <= 0 || rng.uni() < exp(-dlt / temp)) {
                     mate[x1] = y1; mate[y1] = x1; mate[x2] = y2; mate[y2] = x2;
                     cyc[x1] = cyc[y1] = c1; cyc[x2] = cyc[y2] = c2;
+                    lx[x1] = lx[y1] = l1; lx[x2] = lx[y2] = l2;
                     rebuild();
                 }
             } else {
@@ -312,10 +390,11 @@ static void design() {
                 double cur = fullc(a, b);
                 if (p1 - cur > temp * 8) continue;
                 int c1 = pairPen(a, e);
-                double dlt = p1 + c1 * BIG - cur;
+                double l1 = pairLx(a, e);
+                double dlt = p1 + c1 * BIG + l1 - cur;
                 if (dlt <= 0 || rng.uni() < exp(-dlt / temp)) {
                     mate[b] = -1; mate[a] = e; mate[e] = a; singles[si] = b;
-                    cyc[b] = 0; cyc[a] = cyc[e] = c1;
+                    cyc[b] = 0; cyc[a] = cyc[e] = c1; lx[b] = 0; lx[a] = lx[e] = l1;
                     rebuild();
                 }
             }
@@ -326,7 +405,7 @@ static void design() {
             int a = a0, b = mate[a0];
             double bestc = 1e18; int kind = -1, x = -1, y = -1;
             for (int e = 0; e < P; e++) {
-                if (mate[e] >= 0 || e == a || e == b) continue;
+                if (mate[e] != -1 || e == a || e == b) continue;
                 double c1 = pcost(a, e);
                 if (c1 < bestc && pairOK(a, e)) { bestc = c1; kind = 0; x = e; }
                 double c2 = pcost(e, b);
@@ -342,17 +421,53 @@ static void design() {
                 if (n2 < bestc && pairOK(a, d) && pairOK(b, c)) { bestc = n2; kind = 3; x = c; y = d; }
             }
             if (kind < 0) {
+                // この組の違う前のビットの黒の紙・白の紙を 1 つ変えて、ほかの組を壊さずに輪を消す
+                u64 d = (A[a] ^ A[b]) & frontMask;
+                for (u64 dd = d; dd && kind < 0; dd &= dd - 1) {
+                    int f = fidx[__builtin_ctzll(dd)], bb = fbit[f];
+                    int ou = cu[f], ov = cv[f];
+                    for (int nu = 0; nu < C && kind < 0; nu++) for (int nv = 0; nv < C && kind < 0; nv++) {
+                        if (nu == nv || (nu == ou && nv == ov)) continue;
+                        cu[f] = nu; cv[f] = nv;
+                        bool ok = pairOK(a, b);
+                        for (int t2 = 0; t2 < P && ok; t2++) if (mate[t2] > t2 && t2 != a && ((A[t2] ^ A[mate[t2]]) >> bb & 1)) ok = pairOK(t2, mate[t2]);
+                        if (ok) kind = 5;
+                        else { cu[f] = ou; cv[f] = ov; }
+                    }
+                }
+            }
+            if (kind < 0) {
                 // 組を 2 人に分け、1 人用の目標どうしで輪のない組を新しく作る
                 double bc = 1e18; int ex = -1, ey = -1;
                 for (int e = 0; e < P; e++) {
-                    if (mate[e] >= 0 || e == a || e == b) continue;
+                    if (mate[e] != -1 || e == a || e == b) continue;
                     for (int g = e + 1; g < P; g++) {
-                        if (mate[g] >= 0 || g == a || g == b) continue;
+                        if (mate[g] != -1 || g == a || g == b) continue;
                         double c = pcost(e, g);
                         if (c < bc && pairOK(e, g)) { bc = c; ex = e; ey = g; }
                     }
                 }
                 if (ex >= 0) { kind = 4; mate[a] = mate[b] = -1; mate[ex] = ey; mate[ey] = ex; }
+            }
+            if (kind < 0) {
+                // 組を 2 人に分け、ほかの組に 1 人用の目標を加えて 3 目標の紙にし、紙を 1 枚空ける
+                mate[a] = mate[b] = -1;
+                double bc = 1e18; int bc0 = -1, bd0 = -1, be0 = -1;
+                for (int c = 0; c < P; c++) {
+                    int d = mate[c];
+                    if (d <= c) continue;
+                    double base = pcost(c, d);
+                    for (int e = 0; e < P; e++) {
+                        if (mate[e] != -1) continue;
+                        u64 dmk = (A[c] ^ A[d]) | (A[c] ^ A[e]);
+                        double cst = pc(dmk & handleMask) * WH + pc(dmk & frontMask) * WF - base;
+                        if (cst >= bc) continue;
+                        int m3[3] = {c, d, e};
+                        if (groupOK(m3, 3)) { bc = cst; bc0 = c; bd0 = d; be0 = e; }
+                    }
+                }
+                if (bc0 >= 0) { kind = 7; triples.push_back({bc0, bd0, be0}); mate[bc0] = mate[bd0] = mate[be0] = -2; }
+                else { mate[a] = b; mate[b] = a; }
             }
             if (kind == 0) { mate[b] = -1; mate[a] = x; mate[x] = a; }
             else if (kind == 1) { mate[a] = -1; mate[b] = x; mate[x] = b; }
@@ -360,22 +475,74 @@ static void design() {
             else if (kind == 3) { mate[a] = y; mate[y] = a; mate[b] = x; mate[x] = b; }
             if (getenv("A_DBG")) fprintf(stderr, "repair pair (%d,%d): kind %d\n", a, b, kind);
         }
+        // それでも輪が残り、比べる紙を足せるなら 7 枚目を加えて、輪の組の違うビットを 1 つ付け替える
+        if (ADAPTC && C < 7) {
+            int nbad = 0;
+            for (int t = 0; t < P; t++) if (mate[t] > t && !pairOK(t, mate[t])) nbad++;
+            if (nbad > 0) {
+                int nc = C;  // 新しい比べる紙の番号
+                C++; NP++;
+                for (int a = 0; a < P; a++) {
+                    if (!(mate[a] > a && !pairOK(a, mate[a]))) continue;
+                    int b = mate[a];
+                    bool fixed = false;
+                    // 破られる制約の最小数が減る付け替えを、ほかの組を壊さない範囲で貪欲に続ける
+                    for (int step = 0; step < 8 && !fixed; step++) {
+                        int cur = pairFAS(a, b);
+                        int bestv = cur, bf = -1, bu = -1, bv = -1;
+                        for (u64 dd = (A[a] ^ A[b]) & frontMask; dd; dd &= dd - 1) {
+                            int f = fidx[__builtin_ctzll(dd)], bb = fbit[f];
+                            int ou = cu[f], ov = cv[f];
+                            for (int x = 0; x < C; x++) for (int y = 0; y < C; y++) {
+                                if (x == y || (x == ou && y == ov)) continue;
+                                cu[f] = x; cv[f] = y;
+                                int v = pairFAS(a, b);
+                                if (v < bestv) {
+                                    bool ok = true;
+                                    for (int t2 = 0; t2 < P && ok; t2++) if (mate[t2] > t2 && t2 != a && ((A[t2] ^ A[mate[t2]]) >> bb & 1)) ok = pairOK(t2, mate[t2]);
+                                    if (ok) { bestv = v; bf = f; bu = x; bv = y; }
+                                }
+                                cu[f] = ou; cv[f] = ov;
+                            }
+                        }
+                        if (bf < 0) break;
+                        cu[bf] = bu; cv[bf] = bv;
+                        if (bestv == 0) fixed = true;
+                    }
+                    if (getenv("A_DBG")) fprintf(stderr, "adapt C: pair (%d,%d) %s\n", a, b, fixed ? "fixed" : "not fixed");
+                }
+                // 組が 1 つ多く要る: 1 人用どうしで輪のない組を作る
+                double bc = 1e18; int ex = -1, ey = -1;
+                for (int e = 0; e < P; e++) {
+                    if (mate[e] != -1) continue;
+                    for (int g = e + 1; g < P; g++) {
+                        if (mate[g] != -1) continue;
+                        double c = pcost(e, g);
+                        if (c < bc && pairOK(e, g)) { bc = c; ex = e; ey = g; }
+                    }
+                }
+                if (ex >= 0) { mate[ex] = ey; mate[ey] = ex; }
+                if (getenv("A_DBG")) fprintf(stderr, "adapt C: C=%d extra pair %s\n", C, ex >= 0 ? "ok" : "none");
+            }
+        }
         // それでも輪の残る組は解く（1 人ずつにする）
         int bad = 0;
         double cost = 0;
         for (int t = 0; t < P; t++) if (mate[t] > t) {
-            if (!pairOK(t, mate[t])) { bad++; mate[mate[t]] = -1; mate[t] = -1; }
-            else { got++; cost += pcost(t, mate[t]); }
+            if (!pairOK(t, mate[t])) bad++;
+            got++; cost += pcost(t, mate[t]);
         }
+        got += 2 * (int)triples.size();  // 3 目標の紙 1 枚は組 2 つ分の紙を浮かせる
         if (getenv("A_DBG")) fprintf(stderr, "pair SA: it %ld  ok %d  cyclic %d  cost/pair %.2f\n", it, got, bad, got ? cost / got : 0.0);
     }
     if (got < NP) { fprintf(stderr, "pairs not enough: %d / %d\n", got, NP); }
     // 4. 設計用の紙の一覧
     dp.clear();
     for (int a = 0; a < P; a++) {
-        if (mate[a] < 0) dp.push_back({a, -1, 1});
-        else if (a < mate[a]) dp.push_back({a, mate[a], 2});
+        if (mate[a] == -1) dp.push_back({a, -1, 1, -1, 0});
+        else if (mate[a] >= 0 && a < mate[a]) dp.push_back({a, mate[a], 2, -1, A[a] ^ A[mate[a]]});
     }
+    for (auto& tr : triples) dp.push_back({tr[0], tr[1], 3, tr[2], (A[tr[0]] ^ A[tr[1]]) | (A[tr[0]] ^ A[tr[2]])});
     int NM = dp.size();  // = K - C（組が足りないときは多くなる）
     // 5. 束の割り当て（焼きなまし）
     vector<vector<int>> mem(H);
@@ -405,7 +572,10 @@ static void design() {
         long it = 0;
         double tnow = 0;
         while (true) {
-            if ((it & 63) == 0) { tnow = (elapsed() - t0) / tl; if (tnow >= 1) break; }
+            if ((it & 63) == 0) {
+                tnow = envi("A_ITERMODE", 1) ? it / envd("A_SIT", 150000) : (elapsed() - t0) / tl;
+                if (tnow >= 1 || elapsed() > envd("A_SHARD", 1.65)) break;
+            }
             it++;
             double temp = T1 * pow(T2 / T1, tnow);
             int k = rng.rnd(NM), i = bundleOf[k];
@@ -430,7 +600,7 @@ static void design() {
             }
         }
         if (getenv("A_DBG")) {
-            fprintf(stderr, "design: pairs %d/%d  bundle cost %.3f per order  sizes:", got, NP, total / 256);
+            fprintf(stderr, "design: pairs %d/%d  bundle cost %.3f per order  bundle SA it %ld  t=%.2f  sizes:", got, NP, total / 256, it, elapsed());
             for (int i = 0; i < H; i++) fprintf(stderr, " %zu", mem[i].size());
             fprintf(stderr, "\n");
         }
@@ -458,16 +628,17 @@ static void design() {
         for (int k : m) {
             const DPaper& p = dp[k];
             u64 msk = frontMask | rankBefore[i + 1];
-            if (p.t2 >= 0) msk &= ~(A[p.t1] ^ A[p.t2]);
+            msk &= ~p.dm;
             if (id >= K) { fprintf(stderr, "too many papers\n"); exit(1); }
             pmask[id] = msk; pblack[id] = A[p.t1] & msk; home[id] = i; isComp[id] = 0; prio[id] = (int)(&k - &m[0]);
-            paperOf[p.t1] = id; partnerOf[p.t1] = p.t2;
-            if (p.t2 >= 0) { paperOf[p.t2] = id; partnerOf[p.t2] = p.t1; }
+            paperOf[p.t1] = id; partnerOf[p.t1] = p.t2; gdiff[p.t1] = p.dm;
+            if (p.t2 >= 0) { paperOf[p.t2] = id; partnerOf[p.t2] = p.t1; gdiff[p.t2] = p.dm; }
+            if (p.t3 >= 0) { paperOf[p.t3] = id; partnerOf[p.t3] = p.t1; gdiff[p.t3] = p.dm; }
             id++;
         }
     }
     while (id < K) { pmask[id] = 0; pblack[id] = 0; home[id] = H; isComp[id] = 0; id++; }  // 余り（全部穴）
-    for (int t = 0; t < P; t++) if (partnerOf[t] >= 0) consFor(t, partnerOf[t], tadj[t]);
+    for (int t = 0; t < P; t++) if (partnerOf[t] >= 0) consMask(t, gdiff[t], tadj[t]);
 }
 
 // ---------------- 実行 ----------------
@@ -479,9 +650,17 @@ static bool visibleAt(int idx) {
     for (int i = 0; i < idx; i++) cov |= pmask[st[i]];
     return (pmask[st[idx]] & ~cov) != 0;
 }
+static const char* PHASE = "";
+static int DBG_T = -1, DBG_MP = -1, DBG_KEEP = -1, DBG_D0 = -1;
 static void mv(int k, int d) {
     int i = posOf(k);
-    if (!visibleAt(i)) { fprintf(stderr, "invisible move k=%d\n", k); exit(1); }
+    if (!visibleAt(i)) {
+        int fc = 0; while (fc < (int)st.size() && !isComp[st[fc]]) fc++;
+        fprintf(stderr, "invisible move k=%d pos=%d home=%d phase=%s firstComp=%d t=%d mp=%d(h%d) pair=%d keep=%d dec0=%d top:", k, i, home[k], PHASE, fc, DBG_T, DBG_MP, DBG_MP >= 0 ? home[DBG_MP] : -9, DBG_T >= 0 ? partnerOf[DBG_T] : -9, DBG_KEEP, DBG_D0);
+        for (int z = 0; z < 6 && z < (int)st.size(); z++) fprintf(stderr, " %d(h%d)", st[z], isComp[st[z]] ? -1 : home[st[z]]);
+        fprintf(stderr, "\n");
+        exit(1);
+    }
     st.erase(st.begin() + i);
     st.insert(st.begin() + d, k);
     ops.push_back({k, d});
@@ -508,7 +687,7 @@ static void arrangeComps(int t) {
     int goal = -1; double best = 1e18; int bestd = 1 << 30;
     while (h < tl) {
         int p = q[h++];
-        if (dist[p] > bestd + 2) break;
+        if (goal >= 0 && dist[p] > bestd + 2) break;
         if (permValid(p, adj)) {
             double sc = dist[p] + LAMC * permE[p];
             if (sc < best) { best = sc; goal = p; bestd = min(bestd, dist[p]); }
@@ -516,6 +695,17 @@ static void arrangeComps(int t) {
         for (int e = 0; e < (int)trans[p].size(); e++) {
             int nx = trans[p][e][2];
             if (dist[nx] < 0) { dist[nx] = dist[p] + 1; par[nx] = p; pmv[nx] = e; q[tl++] = nx; }
+        }
+    }
+    if (goal < 0) {
+        // 合う並びがない（輪の残った組）: 破る制約が最少で、近い並び
+        int bv = 1 << 30;
+        for (int p = 0; p < NPERM; p++) {
+            if (dist[p] < 0) continue;
+            int v = 0;
+            for (int x = 0; x < C; x++) v += __builtin_popcount(adj[x] & ~belowM[p][x]);
+            v = v * 100 + dist[p];
+            if (v < bv) { bv = v; goal = p; }
         }
     }
     if (goal == cur) return;
@@ -535,6 +725,9 @@ static int bundleTop(int b) {
     return -1;
 }
 // ビット bit の色を want にする（束の先頭の反転）
+int RETSCORE = 1, FLIPSC = 1, DIGSC = 0; double DIG_ALT = 1.0, FS_ALT = 1.0, FS_W = 0.15; double RS_COL = 1.0, RS_ALT = 1.0, RS_W = 0.15;
+double pw[K];
+char isOut[K];
 static void fixBit(int bit, int want) {
     for (int guard = 0; guard < 400; guard++) {
         int idx = -1;
@@ -547,14 +740,41 @@ static void fixBit(int bit, int want) {
             if ((pmask[q] >> bit & 1) && (int)(pblack[q] >> bit & 1) == want) { widx = i; break; }
         }
         if (widx < 0) { fprintf(stderr, "no right color at bit %d\n", bit); return; }
+        int q = st[idx], k = rnk[bit];
+        if (FLIPSC && k >= 0 && !isComp[q] && home[q] == k && home[st[widx]] == k) {
+            // 沈める先を点で選ぶ: w より下の束 k の位置ごとに、上 2 枚の色と使われやすさで点をつける
+            static int R[K]; int L = 0, iw = -1;
+            for (int i = 0; i < (int)st.size(); i++) {
+                int z = st[i];
+                if (i == idx || isComp[z] || home[z] != k || isOut[z]) continue;
+                if (i == widx) iw = L;
+                R[L++] = i;
+            }
+            if (iw >= 0) {
+                static double sufW[K + 1];
+                sufW[L] = 0;
+                for (int i = L - 1; i >= 0; i--) sufW[i] = sufW[i + 1] + pw[st[R[i]]];
+                double best = 1e18; int bm = iw + 1;
+                for (int m = iw + 1; m <= L; m++) {
+                    int topc = (int)(pblack[st[R[0]]] >> bit & 1);
+                    int secc = (m == 1) ? (int)(pblack[q] >> bit & 1) : (L >= 2 ? (int)(pblack[st[R[1]]] >> bit & 1) : -1);
+                    double sc = (secc >= 0 && secc == topc) ? FS_ALT : 0;
+                    sc += FS_W * (pw[q] * m + sufW[m]) + 0.01 * m;
+                    if (sc < best) { best = sc; bm = m; }
+                }
+                int at = bm < L ? R[bm] : R[L - 1] + 1;  // R の位置は q を抜く前の添字
+                mv(q, at - (idx < at ? 1 : 0));
+                continue;
+            }
+        }
         mv(st[idx], widx);  // w の直下へ
     }
 }
 
 vector<int> outs;
-char isOut[K];
 double PNU;
 int RETSLOT;
+int STAY = 1, PLAN2 = 1;
 // 束 k の先頭から、ビット hb[k] で want 色の紙が出るまでに沈める枚数（出ている紙は数えない）
 static int flipCost(int k, int want) {
     int bit = hb[k], c = 0;
@@ -578,6 +798,7 @@ static int bundleCount(int k) {
 static void fixDP(int mp, int t) {
     u64 d = display();
     int bad[64], wrong[64], fc[64], tp[64], cnt[64];
+    static int bl[64][8];  // 束 i の上から 8 枚（主の紙を除く）
     for (int i = 0; i < H; i++) {
         int bit = hb[i];
         bad[i] = !(pmask[mp] >> bit & 1);
@@ -619,6 +840,313 @@ static void fixDP(int mp, int t) {
     }
 }
 
+
+// ================= 第 2 段: 計画つきの 1 注文 =================
+// 外に出ている紙（前の主の紙・範囲塗りの紙）ごとに「戻す / 範囲塗りに置き直す / そのまま残す」を、
+// 束の一番上の紙の範囲塗りと反転と一緒に DP で選ぶ。
+
+static u64 displayOf(const vector<int>& S) {
+    u64 cov = 0, b = 0;
+    for (int q : S) { u64 nb = pmask[q] & ~cov; b |= nb & pblack[q]; cov |= nb; if (cov == ~0ULL) break; }
+    return b;
+}
+static void simMove(vector<int>& S, int k, int d) {
+    for (int i = 0; i < (int)S.size(); i++) if (S[i] == k) { S.erase(S.begin() + i); break; }
+    S.insert(S.begin() + d, k);
+}
+// x を自分の束へ戻す深さ（束の先頭。色が合わず、今の先頭の色が合えば 2 枚目。新しい主の束なら主の直下）
+static int returnDepthOn(const vector<int>& S, const char* of, int x, int t, int mp) {
+    int j = home[x], bit = hb[j];
+    int want = A[t] >> bit & 1;
+    int pi = -1;
+    for (int i = 0; i < (int)S.size(); i++) if (S[i] == x) { pi = i; break; }
+    if (j == home[mp] && x != mp) {
+        for (int i = 0; i < (int)S.size(); i++) if (S[i] == mp) { int d = i + 1 - (pi < i ? 1 : 0); return d; }
+    }
+    bool covered = (pmask[mp] >> bit & 1) && x != mp;
+    if (RETSCORE) {
+        // 08yp の homeNp2 と同じ考え: 束の中の位置ごとに点をつけて最小の所へ
+        static int pos[K]; int L = 0;
+        for (int i = 0; i < (int)S.size(); i++) { int q = S[i]; if (i == pi || isComp[q] || home[q] != j || of[q]) continue; pos[L++] = i; }
+        if (L > 0) {
+            double best = 1e18; int bi = 0;
+            double suf = 0;
+            static double sufW[K + 1];
+            sufW[L] = 0;
+            for (int i = L - 1; i >= 0; i--) sufW[i] = sufW[i + 1] + pw[S[pos[i]]];
+            (void)suf;
+            for (int i = 0; i <= L; i++) {
+                int topc = i == 0 ? (int)(pblack[x] >> bit & 1) : (int)(pblack[S[pos[0]]] >> bit & 1);
+                int secc = i == 0 ? (int)(pblack[S[pos[0]]] >> bit & 1) : (i == 1 ? (int)(pblack[x] >> bit & 1) : (L >= 2 ? (int)(pblack[S[pos[1]]] >> bit & 1) : -1));
+                double sc = 0;
+                if (!covered && topc != want) sc += RS_COL;
+                if (secc >= 0 && secc == topc) sc += RS_ALT;
+                sc += RS_W * (pw[x] * i + sufW[i]);
+                sc += 0.01 * i;
+                if (sc < best) { best = sc; bi = i; }
+            }
+            int at = bi < L ? pos[bi] : pos[L - 1] + 1;
+            return at - (pi < at ? 1 : 0);
+        }
+    }
+    int top = -1;
+    for (int i = 0; i < (int)S.size(); i++) { int q = S[i]; if (i == pi || isComp[q] || home[q] != j || of[q]) continue; top = i; break; }
+    if (top < 0) {  // 束が空: 次の束の先頭の上
+        for (int i = 0; i < (int)S.size(); i++) { int q = S[i]; if (i == pi || isComp[q] || of[q]) continue; if (home[q] > j) { top = i; break; } }
+        if (top < 0) top = S.size();
+        return top - (pi < top ? 1 : 0);
+    }
+    int d = top - (pi < top ? 1 : 0);
+    if (!covered && (int)(pblack[x] >> bit & 1) != want && (int)(pblack[S[top]] >> bit & 1) == want) d++;
+    return d;
+}
+static int firstInPlace(const vector<int>& S, const char* of, int k) {
+    for (int i = 0; i < (int)S.size(); i++) { int q = S[i]; if (!isComp[q] && !of[q] && home[q] == k) return i; }
+    return -1;
+}
+double cRet2 = 0, cStay = 0, cRepaint = 0, cTopPaint = 0, cFlip2 = 0, cPile = 0;
+int PILE = 1, PILEMAX = 3, PKMAX = 3;
+double cPaintDig = 0;
+double sWrong = 0, sBad = 0, sFlipN = 0, sFc1 = 0, sFc2 = 0, sIvBits = 0, sIvN = 0;
+static void processOrder(int t, double& cComp, double& cDig, double& cBring, double& cFix, double& cPairOrd) {
+    int mp = paperOf[t], b = home[mp];
+    // 比べる紙より上に積んだ紙（前の主の紙など）: 新しい主の紙が 1 人用で、全部をその下に隠せるなら残す
+    int firstComp = 0;
+    while (firstComp < (int)st.size() && !isComp[st[firstComp]]) firstComp++;
+    bool keepPile = false;
+    if (PILE && firstComp > 0 && partnerOf[t] < 0 && firstComp <= PILEMAX + 1) {
+        keepPile = true;
+        for (int i = 0; i < firstComp; i++) {
+            int y = st[i];
+            if (y == mp) { if (i != 0) { keepPile = false; break; } continue; }  // 主の紙が一番上なら、そのまま使う
+            if (home[y] >= b) { keepPile = false; break; }
+        }
+        if (keepPile && st[0] != mp && firstComp > PILEMAX) keepPile = false;
+    }
+    static char inPile[K];
+    memset(inPile, 0, K);
+    if (keepPile) {
+        for (int i = 0; i < firstComp; i++) inPile[st[i]] = 1;
+        // 積んだ紙に隠れて見えない外の紙は、新しい主の紙の下でも隠れたまま: この注文は残す
+        for (int i = firstComp; i < (int)st.size(); i++) if (isOut[st[i]] && !visibleAt(i)) inPile[st[i]] = 1;
+    }
+    vector<int> ol;
+    for (int q : st) if (isOut[q] && !inPile[q]) ol.push_back(q);
+    bool topIsOut = !keepPile && !isComp[st[0]] && isOut[st[0]];
+    if (keepPile) cPile += firstComp;
+    // 外の紙の今の区間（すぐ下の束の rank 〜 自分の rank）
+    int oI0[K];
+    for (int x : ol) {
+        int pi = posOf(x), i0 = H;
+        if (pi < firstComp) i0 = -1;  // 比べる紙より上: 残せない（前のビットを塞ぐ）
+        else for (int i = pi + 1; i < (int)st.size(); i++) { int q = st[i]; if (!isComp[q] && !isOut[q]) { i0 = home[q]; break; } }
+        oI0[x] = i0;
+    }
+    // S: すべて戻した重ね
+    vector<int> S = st;
+    static char of[K];
+    memcpy(of, isOut, K);
+    for (int x : ol) { int d = returnDepthOn(S, of, x, t, mp); simMove(S, x, d); of[x] = 0; }
+    vector<int> S2 = S;
+    simMove(S2, mp, 0);
+    u64 disp = displayOf(S2);
+    int bad[64], wrong[64], fc[64], tp[64], cnt[64];
+    static int bl[64][8];  // 束 i の上から 8 枚（主の紙を除く）
+    for (int i = 0; i < H; i++) {
+        int bit = hb[i];
+        bad[i] = !(pmask[mp] >> bit & 1);
+        wrong[i] = bad[i] && (((disp ^ A[t]) >> bit) & 1);
+        // 反転の手数: 束 i の先頭から、要る色の紙までの枚数（主の紙は数えない）
+        int c = 0, want = A[t] >> bit & 1; fc[i] = 1000;
+        tp[i] = -1; cnt[i] = 0;
+        for (int q : S) {
+            if (isComp[q] || home[q] != i || q == mp) continue;
+            if (tp[i] < 0) tp[i] = q;
+            if (cnt[i] < 8) bl[i][cnt[i]] = q;
+            cnt[i]++;
+            if (fc[i] == 1000) { if ((int)(pblack[q] >> bit & 1) == want) fc[i] = c; else c++; }
+        }
+        if (!wrong[i]) fc[i] = 0;
+    }
+    // 区間の点
+    auto ivCost = [&](int x, int i, int j, double base) -> double {
+        double c = base;
+        for (int k = i; k <= j; k++) {
+            if (!bad[k]) continue;
+            int bit = hb[k];
+            if (pmask[x] >> bit & 1) { if ((int)(pblack[x] >> bit & 1) != (int)(A[t] >> bit & 1)) return 1e18; }
+            else c += fc[k];
+        }
+        return c;
+    };
+    auto overlapsOther = [&](int x, int i, int j) -> bool {
+        for (int y : ol) {
+            if (y == x) continue;
+            int a = oI0[y] < 0 ? 0 : oI0[y], bb = home[y];
+            if (!(j < a || bb < i)) return true;
+        }
+        return false;
+    };
+    double f[65];
+    int chJ[64], chX[64], chKind[64], chK[64];  // kind 0: 束の上から chK 枚目 1: 置き直し 2: 残す
+    f[H] = 0;
+    for (int i = H - 1; i >= 0; i--) {
+        f[i] = f[i + 1] + fc[i]; chJ[i] = -1;
+        for (int j = i; j < H; j++) {
+            if (i <= b && b <= j) continue;  // 主の取っ手のビットを塞がない
+            // 束 j の上から k 枚目の紙（上の k 枚をその下へ沈めてから使う）
+            if (bad[j]) for (int k = 0; k < PKMAX && k < 8 && k + 1 < cnt[j]; k++) {
+                double c = ivCost(bl[j][k], i, j, 1 + k + PNU);
+                if (c + f[j + 1] < f[i] - 1e-9) { f[i] = c + f[j + 1]; chJ[i] = j; chX[i] = bl[j][k]; chKind[i] = 0; chK[i] = k; }
+            }
+            for (int x : ol) {
+                if (home[x] != j || x == mp) continue;
+                if (!overlapsOther(x, i, j)) {
+                    double c = ivCost(x, i, j, PNU);
+                    if (c + f[j + 1] < f[i] - 1e-9) { f[i] = c + f[j + 1]; chJ[i] = j; chX[i] = x; chKind[i] = 1; }
+                }
+                if (STAY && oI0[x] == i) {
+                    double c = ivCost(x, i, j, PNU - 1);
+                    if (c + f[j + 1] < f[i] - 1e-9) { f[i] = c + f[j + 1]; chJ[i] = j; chX[i] = x; chKind[i] = 2; }
+                }
+            }
+        }
+    }
+    for (int i = 0; i < H; i++) { sBad += bad[i]; sWrong += wrong[i]; }
+    // 決めた区間
+    vector<array<int, 4>> ivs;  // (i, j, x, kind)
+    static char decided[K];
+    for (int x : ol) decided[x] = 0;
+    for (int i = 0; i < H;) {
+        if (chJ[i] < 0) { i++; continue; }
+        ivs.push_back({i, chJ[i], chX[i], chKind[i]});
+        { int nb = 0; for (int k = i; k <= chJ[i]; k++) if (wrong[k] && (pmask[chX[i]] >> hb[k] & 1)) nb++; sIvBits += nb; sIvN++; }
+        if (chKind[i] >= 1) decided[chX[i]] = chKind[i];
+        i = chJ[i] + 1;
+    }
+    PHASE = "outs";
+    DBG_T = t; DBG_MP = mp; DBG_KEEP = keepPile; DBG_D0 = ol.empty() ? -9 : decided[ol[0]];
+    // 実行 1: 外の紙（上から順に）
+    size_t o0 = ops.size();
+    for (int x : ol) {
+        if (decided[x] == 2) { cStay++; continue; }
+        if (decided[x] == 1) {
+            int i = -1;
+            for (auto& v : ivs) if (v[2] == x) i = v[0];
+            int xi = posOf(x);
+            int ti = firstInPlace(st, isOut, i);
+            if (ti < 0) ti = st.size();
+            mv(x, ti - (xi < ti ? 1 : 0));
+            cRepaint++;
+            continue;
+        }
+        int d = returnDepthOn(st, isOut, x, t, mp);
+        mv(x, d);
+        isOut[x] = 0;
+        cRet2++;
+    }
+    size_t o1 = ops.size();
+    PHASE = "comps";
+    // 実行 2: 比べる紙
+    if (partnerOf[t] >= 0) { arrangeComps(t); cPairOrd++; }
+    size_t o2 = ops.size();
+    PHASE = "dig";
+    // 実行 3: 主の紙を掘り出して一番上へ
+    if (!(st[0] == mp)) {
+        int top = firstInPlace(st, isOut, b), pi = posOf(mp);
+        int moved = 0;
+        while (top >= 0 && top < pi) {
+            int qk = st[top];
+            if (DIGSC) {
+                // 主の紙より下の束 b の位置ごとに、使われやすさで点をつける（主の紙は出ていく）
+                static int R[K]; int L = 0, im = -1;
+                for (int i = 0; i < (int)st.size(); i++) {
+                    int z = st[i];
+                    if (i == top || isComp[z] || home[z] != b || isOut[z]) continue;
+                    if (z == mp) im = L;
+                    R[L++] = i;
+                }
+                static double sufW[K + 1];
+                sufW[L] = 0;
+                for (int i = L - 1; i >= 0; i--) sufW[i] = sufW[i + 1] + (st[R[i]] == mp ? 0 : pw[st[R[i]]]);
+                double best = 1e18; int bm = im + 1;
+                int bitb = hb[b];
+                for (int m = im + 1; m <= L; m++) {
+                    double sc = RS_W * (pw[qk] * (m - 1) + sufW[m]) + 0.01 * m;
+                    // 主の紙が出ていった後の束 b の上 2 枚（R から mp を除き、qk を m に入れた並び）
+                    int c0 = -1, c1 = -1, got = 0;
+                    for (int z = 0; z <= L && got < 2; z++) {
+                        int pp = -1;
+                        if (z == m) pp = qk;
+                        if (pp < 0 && z < L) { int zz = st[R[z]]; if (zz != mp) pp = zz; }
+                        if (z == m && z < L) {  // qk の後に R[z] も続く
+                            int cc = (int)(pblack[qk] >> bitb & 1);
+                            if (got == 0) c0 = cc; else c1 = cc;
+                            got++;
+                            int zz = st[R[z]];
+                            if (zz != mp && got < 2) { c1 = (int)(pblack[zz] >> bitb & 1); got++; }
+                            continue;
+                        }
+                        if (pp < 0) continue;
+                        int cc = (int)(pblack[pp] >> bitb & 1);
+                        if (got == 0) c0 = cc; else c1 = cc;
+                        got++;
+                    }
+                    if (got == 2 && c0 == c1) sc += DIG_ALT;
+                    if (sc < best) { best = sc; bm = m; }
+                }
+                int at = bm < L ? R[bm] : R[L - 1] + 1;
+                mv(qk, at - (top < at ? 1 : 0));
+            } else mv(qk, (pi - 1) + 1 + moved);
+            moved++;
+            top = firstInPlace(st, isOut, b); pi = posOf(mp);
+        }
+        size_t o3 = ops.size();
+        mv(mp, 0);
+        cDig += o3 - o2; cBring += 1;
+    }
+    isOut[mp] = 1;
+    PHASE = "fix";
+    // 実行 4: 束の先頭の範囲塗りと反転
+    size_t o4 = ops.size();
+    vector<char> inIv(H, 0);
+    for (auto& v : ivs) for (int k = v[0]; k <= v[1]; k++) inIv[k] = 1;
+    int vi = 0;
+    for (int i = 0; i < H;) {
+        if (vi < (int)ivs.size() && ivs[vi][0] == i) {
+            auto v = ivs[vi++];
+            int x = v[2];
+            if (v[3] == 0) {
+                // x より上にある束 j の紙を x の下へ沈める
+                int j = v[1], moved = 0;
+                for (int g = 0; g < 8; g++) {
+                    int top = firstInPlace(st, isOut, j), xi0 = posOf(x);
+                    if (top < 0 || top >= xi0) break;
+                    mv(st[top], (xi0 - 1) + 1 + moved);
+                    moved++;
+                    cPaintDig++;
+                }
+                int xi = posOf(x);
+                int ti = firstInPlace(st, isOut, i);
+                if (ti < 0) ti = st.size();
+                mv(x, ti - (xi < ti ? 1 : 0));
+                isOut[x] = 1;
+                cTopPaint++;
+            }
+            for (int k = v[0]; k <= v[1]; k++) if (bad[k] && !(pmask[x] >> hb[k] & 1)) fixBit(hb[k], A[t] >> hb[k] & 1);
+            i = v[1] + 1;
+            continue;
+        }
+        if (bad[i]) { size_t z = ops.size(); fixBit(hb[i], A[t] >> hb[i] & 1); cFlip2 += ops.size() - z; if (ops.size() > z) { sFlipN++; if (ops.size() - z == 1) sFc1++; else sFc2++; } }
+        i++;
+    }
+    cComp += o2 - o1;
+    cFix += ops.size() - o4;
+    (void)o0;
+    outs.clear();
+    for (int q : st) if (isOut[q]) outs.push_back(q);
+}
+
 int main() {
     T0 = chrono::steady_clock::now();
     rng = RNG(envi("A_SEED", 1) * 0x9E3779B97F4A7C15ULL + 12345);
@@ -641,6 +1169,11 @@ int main() {
         buildPermValue(pt, tadj);
     }
     RETSLOT = envi("A_RETSLOT", 0);
+    STAY = envi("A_STAY", 1); PLAN2 = envi("A_PLAN2", 1);
+    PILE = envi("A_PILE", 1); PILEMAX = envi("A_PILEMAX", 3); PKMAX = envi("A_PKMAX", 3);
+    RETSCORE = envi("A_RETSCORE", 1); FLIPSC = envi("A_FLIPSC", 1); DIGSC = envi("A_DIGSC", 0); DIG_ALT = envd("A_DIGALT", 1.0); FS_ALT = envd("A_FSALT", 1.0); FS_W = envd("A_FSW", 0.15); RS_COL = envd("A_RSCOL", 1.0); RS_ALT = envd("A_RSALT", 1.0); RS_W = envd("A_RSW", 0.15);
+    for (int k = 0; k < K; k++) pw[k] = 0;
+    for (int t = 0; t < P; t++) pw[paperOf[t]] += 1;
     for (int i = 0; i < K; i++) {
         char s[N + 1];
         for (int j = 0; j < N; j++) s[j] = (pmask[i] >> j & 1) ? ((pblack[i] >> j & 1) ? '1' : '0') : '.';
@@ -660,6 +1193,29 @@ int main() {
         if (t < 0) return 0;
         ops.clear();
         int mp = paperOf[t];
+        if (PLAN2) {
+            vector<int> st0 = st;
+            processOrder(t, cComp, cDig, cBring, cFix, cPairOrd);
+            if (getenv("A_REPLAYCNT")) {
+                static double canDel = 0;
+                for (int e = 0; e < (int)ops.size(); e++) {
+                    vector<int> S = st0;
+                    bool ok = true;
+                    for (int f2 = 0; f2 < (int)ops.size() && ok; f2++) {
+                        if (f2 == e) continue;
+                        int k2 = ops[f2].first, d2 = ops[f2].second;
+                        u64 cov = 0; int pi = -1;
+                        for (int i = 0; i < (int)S.size(); i++) { if (S[i] == k2) { pi = i; break; } cov |= pmask[S[i]]; }
+                        if (!(pmask[k2] & ~cov)) { ok = false; break; }
+                        S.erase(S.begin() + pi);
+                        if (d2 > (int)S.size()) d2 = S.size();
+                        S.insert(S.begin() + d2, k2);
+                    }
+                    if (ok && displayOf(S) == A[t]) canDel++;
+                }
+                if (q == R - 1) fprintf(stderr, "deletable single ops per order %.3f\n", canDel / R);
+            }
+        } else {
         // 1. 外に出ている紙（前の主の紙・範囲塗りの紙）を自分の束の先頭か 2 枚目へ戻す
         while (!outs.empty()) {
             int prev = outs.back(); outs.pop_back();
@@ -716,6 +1272,7 @@ int main() {
         //    rank i..j をその紙の色で塗る）と反転（束の先頭を、要る色の紙の下へ沈める）を DP で選ぶ
         fixDP(mp, t);
         cFix += ops.size() - o4;
+        }
         if (display() != A[t]) {
             errors++;
             if (getenv("A_DBG")) {
@@ -724,6 +1281,11 @@ int main() {
                 for (int b = 0; b < N; b++) if (x >> b & 1) fprintf(stderr, " %d(%s r%d)", b, fidx[b] >= 0 ? "F" : "H", rnk[b]);
                 fprintf(stderr, "\n");
             }
+        }
+        {
+            static double dupN = 0; static int seen[K]; static int stamp = 0; stamp++;
+            for (auto& o : ops) { if (seen[o.first] == stamp) dupN++; seen[o.first] = stamp; }
+            if (q == R - 1 && getenv("A_DBG")) fprintf(stderr, "dup moves per order %.3f\n", dupN / R);
         }
         totalOps += ops.size();
         printf("%d\n", (int)ops.size());
@@ -734,6 +1296,8 @@ int main() {
         fprintf(stderr, "ops/order %.3f errors %d time %.2f\n", totalOps / (double)R, errors, elapsed());
         fprintf(stderr, "breakdown: return %.3f comp %.3f (pair orders %.3f) dig %.3f bring %.3f fix %.3f | bad bits %.2f wrong %.2f\n",
                 cRet / R, cComp / R, cPairOrd / R, cDig / R, cBring / R, cFix / R, cBad / R, cWrong / R);
+        if (PLAN2) fprintf(stderr, "plan2: return %.3f stay %.3f repaint %.3f toppaint %.3f flips %.3f pile %.3f paintdig %.3f\n", cRet2 / R, cStay / R, cRepaint / R, cTopPaint / R, cFlip2 / R, cPile / R, cPaintDig / R);
+        if (PLAN2) fprintf(stderr, "fixstat: bad %.2f wrong %.2f | flips n %.2f (1手 %.2f, 2手以上 %.2f) | intervals %.2f fixing %.2f wrong bits each\n", sBad / R, sWrong / R, sFlipN / R, sFc1 / R, sFc2 / R, sIvN / R, sIvN ? sIvBits / sIvN : 0.0);
         fprintf(stderr, "bad = hole %.2f + tail %.2f ; dig by bundle size:", cHole / R, cTail / R);
         for (int z = 1; z < 20; z++) if (cDigN[z] > 0) fprintf(stderr, " %d:%.2f(%d)", z, cDigBySize[z] / cDigN[z], (int)cDigN[z]);
         fprintf(stderr, "\n");
