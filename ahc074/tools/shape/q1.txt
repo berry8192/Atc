@@ -1,0 +1,9 @@
+yp shp1 1 8 1 16 3.2e7 9.1e6 AHC_SHP=1
+yp shp4 1 8 1 16 3.2e7 9.1e6 AHC_SHP=4
+yp shfix0 1 8 1 16 3.2e7 9.1e6 AHC_SHFIX=0
+yp pf0 1 8 1 16 3.2e7 9.1e6 AHC_PFAST=0
+yp pshp2 1 8 1 16 3.2e7 9.1e6 AHC_PSHP=2
+yp shp3 1 8 1 16 3.2e7 9.1e6 AHC_SHP=3
+yp pshp1 1 8 1 16 3.2e7 9.1e6 AHC_PSHP=1
+yp pshp4 1 8 1 16 3.2e7 9.1e6 AHC_PSHP=4
+yp shinit1 1 8 1 16 3.2e7 9.1e6 AHC_SHINIT=1

@@ -1,0 +1,122 @@
+[
+ {
+  "time": "2026-11-09 12:00:58+0900",
+  "lang": "C++23 (GCC 15.2.0)",
+  "score": "495243",
+  "size": "518765 Byte",
+  "status": "AC",
+  "sid": "80720395",
+  "rank": 1,
+  "user": "mech_39",
+  "url": "https://atcoder.jp/contests/ahc074/submissions/80720395",
+  "nsub": 27
+ },
+ {
+  "time": "2026-11-09 17:14:13+0900",
+  "lang": "C++23 (GCC 15.2.0)",
+  "score": "509517",
+  "size": "355459 Byte",
+  "status": "AC",
+  "sid": "80725308",
+  "rank": 2,
+  "user": "cuthbert",
+  "url": "https://atcoder.jp/contests/ahc074/submissions/80725308",
+  "nsub": 44
+ },
+ {
+  "time": "2026-11-09 17:23:39+0900",
+  "lang": "C++23 (Clang 21.1.0)",
+  "score": "513002",
+  "size": "522932 Byte",
+  "status": "AC",
+  "sid": "80725536",
+  "rank": 3,
+  "user": "hitonanode",
+  "url": "https://atcoder.jp/contests/ahc074/submissions/80725536",
+  "nsub": 37
+ },
+ {
+  "time": "2026-11-09 16:17:29+0900",
+  "lang": "C++23 (GCC 15.2.0)",
+  "score": "514594",
+  "size": "225802 Byte",
+  "status": "AC",
+  "sid": "80724058",
+  "rank": 4,
+  "user": "Moegi",
+  "url": "https://atcoder.jp/contests/ahc074/submissions/80724058",
+  "nsub": 16
+ },
+ {
+  "time": "2026-11-04 17:52:16+0900",
+  "lang": "C++23 (GCC 15.2.0)",
+  "score": "516641",
+  "size": "186778 Byte",
+  "status": "AC",
+  "sid": "80593625",
+  "rank": 5,
+  "user": "Yuuki2028",
+  "url": "https://atcoder.jp/contests/ahc074/submissions/80593625",
+  "nsub": 32
+ },
+ {
+  "time": "2026-11-09 17:51:39+0900",
+  "lang": "C++23 (GCC 15.2.0)",
+  "score": "522091",
+  "size": "417738 Byte",
+  "status": "AC",
+  "sid": "80726091",
+  "rank": 6,
+  "user": "asi1024",
+  "url": "https://atcoder.jp/contests/ahc074/submissions/80726091",
+  "nsub": 25
+ },
+ {
+  "time": "2026-11-09 18:19:12+0900",
+  "lang": "C++23 (GCC 15.2.0)",
+  "score": "522216",
+  "size": "336248 Byte",
+  "status": "AC",
+  "sid": "80726693",
+  "rank": 7,
+  "user": "motigome",
+  "url": "https://atcoder.jp/contests/ahc074/submissions/80726693",
+  "nsub": 10
+ },
+ {
+  "time": "2026-11-08 22:14:09+0900",
+  "lang": "C++23 (GCC 15.2.0)",
+  "score": "523050",
+  "size": "452047 Byte",
+  "status": "AC",
+  "sid": "80713663",
+  "rank": 8,
+  "user": "katonyonko",
+  "url": "https://atcoder.jp/contests/ahc074/submissions/80713663",
+  "nsub": 32
+ },
+ {
+  "time": "2026-11-09 12:44:39+0900",
+  "lang": "C++23 (GCC 15.2.0)",
+  "score": "523696",
+  "size": "513102 Byte",
+  "status": "AC",
+  "sid": "80720848",
+  "rank": 9,
+  "user": "mtmr_s1",
+  "url": "https://atcoder.jp/contests/ahc074/submissions/80720848",
+  "nsub": 75
+ },
+ {
+  "time": "2026-11-09 17:04:20+0900",
+  "lang": "C++23 (GCC 15.2.0)",
+  "score": "523801",
+  "size": "460962 Byte",
+  "status": "AC",
+  "sid": "80725084",
+  "rank": 10,
+  "user": "thunder",
+  "url": "https://atcoder.jp/contests/ahc074/submissions/80725084",
+  "nsub": 52
+ }
+]

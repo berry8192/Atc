@@ -1,0 +1,3 @@
+# q2 の tgt0_2・tpt0_1 はほかの負荷を受けた (待たせ方 160 / 92 ns/反復) ので作り直す
+yp tgt0_2b 1 8 1 16 0 0 AHC_DTIME=1 AHC_GT0=2
+yp tpt0_1b 1 8 1 16 0 0 AHC_DTIME=1 AHC_PT0=1

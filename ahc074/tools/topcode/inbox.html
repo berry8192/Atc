@@ -1,0 +1,240 @@
+<title>AHC074 上位コード受け取り</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans+JP:wght@400;500;700&display=swap">
+<style>
+/* 縦一列の受け取り表: 順位ごとに 1 行、左に順位、右に貼り付け口と状態 */
+:root {
+  --bg: #f5f6f8;
+  --panel: #ffffff;
+  --ink: #1c2230;
+  --muted: #5d6677;
+  --line: #d9dde5;
+  --accent: #2f5d8a;
+  --ok: #2e7d4f;
+  --warn: #a5650a;
+  --bad: #b3261e;
+  --ok-bg: #e6f3ea;
+  --warn-bg: #fbf0dd;
+  --bad-bg: #fbe7e5;
+  --f-body: "IBM Plex Sans JP", "Hiragino Sans", "Noto Sans JP", "Yu Gothic", sans-serif;
+  --f-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #12161d; --panel: #1a2029; --ink: #e4e8ef; --muted: #9aa3b2; --line: #2c3440;
+    --accent: #7fb0e0; --ok: #6fcf95; --warn: #e3ad55; --bad: #f08a80;
+    --ok-bg: #173323; --warn-bg: #3a2c12; --bad-bg: #3d1a17; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #12161d; --panel: #1a2029; --ink: #e4e8ef; --muted: #9aa3b2; --line: #2c3440;
+  --accent: #7fb0e0; --ok: #6fcf95; --warn: #e3ad55; --bad: #f08a80;
+  --ok-bg: #173323; --warn-bg: #3a2c12; --bad-bg: #3d1a17; color-scheme: dark;
+}
+body {
+  background: var(--bg); color: var(--ink); font-family: var(--f-body); font-size: 15px; line-height: 1.6;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 24px 48px;
+}
+.wrap { max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+h1 { font-size: 1.35rem; margin: 0; text-wrap: balance; letter-spacing: 0.01em; }
+.lead { color: var(--muted); margin: 0; max-width: 62ch; }
+.steps { margin: 0; padding-left: 1.3em; color: var(--muted); display: flex; flex-direction: column; gap: 2px; }
+.summary { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: baseline; font-size: 0.92rem; }
+.summary b { font-family: var(--f-mono); font-variant-numeric: tabular-nums; }
+#note { font-size: 0.9rem; padding: 10px 12px; border-radius: 6px; background: var(--warn-bg); color: var(--warn); }
+.list { display: flex; flex-direction: column; border-top: 1px solid var(--line); }
+.row {
+  display: grid; grid-template-columns: 3.2rem 1fr; gap: 4px 14px; padding-block: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.rank { font-family: var(--f-mono); font-size: 1.5rem; font-weight: 600; color: var(--accent); line-height: 1.2; font-variant-numeric: tabular-nums; }
+.body { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.user { font-weight: 700; font-size: 1.02rem; }
+.meta { font-family: var(--f-mono); font-size: 0.82rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.meta a { color: var(--accent); }
+.pill { font-size: 0.8rem; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+.pill.ok { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
+.pill.warn { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
+.pill.bad { background: var(--bad-bg); color: var(--bad); border-color: transparent; }
+.pill.busy { color: var(--accent); border-color: var(--accent); }
+.drop { display: flex; flex-wrap: wrap; gap: 8px; align-items: stretch; }
+textarea {
+  flex: 1 1 260px; min-width: 0; height: 2.8rem; resize: none; font-family: var(--f-mono); font-size: 0.85rem;
+  padding: 8px 10px; border-radius: 6px; border: 1px dashed var(--line); background: var(--panel); color: var(--ink);
+}
+textarea:focus-visible, label.file:focus-within, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+label.file {
+  display: inline-flex; align-items: center; padding: 0 12px; border-radius: 6px; border: 1px solid var(--line);
+  background: var(--panel); color: var(--ink); cursor: pointer; font-size: 0.88rem; white-space: nowrap; min-height: 2.8rem;
+}
+label.file input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.msg { font-size: 0.85rem; color: var(--muted); margin: 0; }
+.msg.err { color: var(--bad); }
+</style>
+
+<div class="wrap">
+  <header style="display:flex;flex-direction:column;gap:10px">
+    <h1>AHC074 上位コード受け取り</h1>
+    <p class="lead">With AI 部門の暫定順位表（11/9 22:20）の上位 10 人の最後の提出です。コピーしたコードを各行の枠に貼ると、その場でこのページの保存場所に入ります。Claude Code 側から読み出して <code>ahc074/others/top10/</code> に置きます。</p>
+    <ol class="steps">
+      <li>AtCoder の提出ページでコードをコピー（順位の横のリンクから開けます）</li>
+      <li>同じ順位の枠をタップして貼り付け（長押し →「ペースト」）。.cc ファイルがあれば「ファイル」からでも可</li>
+      <li>「保存済み」になったら次へ。AtCoder の表示と大きさが合っているかも出ます</li>
+    </ol>
+  </header>
+  <div class="summary"><span>受け取り <b id="cnt">0</b> / 10</span><span id="conn" class="meta">保存場所に接続中…</span></div>
+  <div id="note" hidden></div>
+  <div class="list" id="list"></div>
+</div>
+
+<script>
+const ROWS = [
+  [1, "mech_39", "80720395", 518765],
+  [2, "cuthbert", "80725308", 355459],
+  [3, "hitonanode", "80725536", 522932],
+  [4, "Moegi", "80724058", 225802],
+  [5, "Yuuki2028", "80593625", 186778],
+  [6, "asi1024", "80726091", 417738],
+  [7, "motigome", "80726693", 336248],
+  [8, "katonyonko", "80713663", 452047],
+  [9, "mtmr_s1", "80720848", 513102],
+  [10, "thunder", "80725084", 460962],
+];
+const fmt = n => n.toLocaleString("en-US");
+const state = {};      // sid -> db の記録
+const els = {};
+let db = null, assets = null;
+
+function build() {
+  const list = document.getElementById("list");
+  for (const [rank, user, sid, size] of ROWS) {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.innerHTML = `
+      <div class="rank">${rank}</div>
+      <div class="body">
+        <div class="head">
+          <span class="user"></span>
+          <span class="pill" data-k="pill">未</span>
+        </div>
+        <div class="meta">AtCoder 上 ${fmt(size)} byte · <a target="_blank" rel="noopener">提出 ${sid}</a></div>
+        <div class="drop">
+          <textarea id="paste-${sid}" placeholder="ここに貼り付け" aria-label="${rank} 位のコードを貼り付け" spellcheck="false" autocomplete="off"></textarea>
+          <label class="file">ファイル<input type="file" id="file-${sid}" accept=".cc,.cpp,.txt,.rs,.py,text/plain"></label>
+        </div>
+        <p class="msg" data-k="msg"></p>
+      </div>`;
+    row.querySelector(".user").textContent = user;
+    row.querySelector("a").href = "https://atcoder.jp/contests/ahc074/submissions/" + sid;
+    const ta = row.querySelector("textarea");
+    const fi = row.querySelector("input[type=file]");
+    els[sid] = { pill: row.querySelector('[data-k="pill"]'), msg: row.querySelector('[data-k="msg"]'), ta, fi };
+    ta.addEventListener("paste", e => {
+      const t = e.clipboardData && e.clipboardData.getData("text/plain");
+      if (t) { e.preventDefault(); take(rank, user, sid, size, t); }
+    });
+    ta.addEventListener("input", () => {           // paste イベントで中身が取れない端末向け
+      const t = ta.value;
+      if (t.length > 200) { ta.value = ""; take(rank, user, sid, size, t); }
+    });
+    fi.addEventListener("change", async () => {
+      const f = fi.files && fi.files[0];
+      if (!f) return;
+      const t = await f.text();
+      fi.value = "";
+      take(rank, user, sid, size, t);
+    });
+    list.appendChild(row);
+  }
+}
+
+function setPill(sid, cls, text) {
+  const p = els[sid].pill;
+  p.className = "pill" + (cls ? " " + cls : "");
+  p.textContent = text;
+}
+function setMsg(sid, text, err) {
+  const m = els[sid].msg;
+  m.textContent = text;
+  m.className = "msg" + (err ? " err" : "");
+}
+
+function render() {
+  let n = 0;
+  for (const [rank, user, sid, size] of ROWS) {
+    const r = state[sid];
+    if (!r) { if (!els[sid].busy) { setPill(sid, "", "未"); setMsg(sid, ""); } continue; }
+    n++;
+    // AtCoder は改行を 2 byte（CRLF）で数え、コピーでは 1 byte（LF）になる
+    const same = r.bytes === size || r.bytes + (r.lines - 1) === size || r.bytes + r.lines === size;
+    const diff = same ? 0 : Math.abs(r.bytes + r.lines - 1 - size) / size;
+    if (same) setPill(sid, "ok", "保存済み・大きさ一致");
+    else if (diff <= 0.02) setPill(sid, "ok", "保存済み");
+    else setPill(sid, "warn", "大きさが違う");
+    if (!els[sid].busy)
+      setMsg(sid, `${fmt(r.lines)} 行 · ${fmt(r.bytes)} byte` + (same && r.bytes !== size ? `（改行 1 つにつき 1 byte 少ないだけで、AtCoder の ${fmt(size)} byte と一致）` : "") + (diff > 0.02 ? `（AtCoder は ${fmt(size)} byte。途中で切れていないか確認して、貼り直せば上書きします）` : ""));
+  }
+  document.getElementById("cnt").textContent = n;
+}
+
+async function take(rank, user, sid, size, text) {
+  if (!assets || !db) {
+    setPill(sid, "bad", "保存できない");
+    setMsg(sid, "このページの保存場所につながっていません。claude.ai にログインした状態で開き直してください。", true);
+    return;
+  }
+  const blob = new Blob([text], { type: "text/plain" });
+  const lines = text.split("\n").length;
+  els[sid].busy = true;
+  setPill(sid, "busy", "保存中");
+  setMsg(sid, `${fmt(lines)} 行 · ${fmt(blob.size)} byte を保存しています…`);
+  try {
+    const up = await assets.upload(blob, { type: "text/plain" });
+    const prev = state[sid] && state[sid].asset;
+    await db.collection("codes").doc(sid).set({ rank, user, sid, asset: up.id, bytes: blob.size, lines, at: new Date().toISOString() });
+    state[sid] = { rank, user, sid, asset: up.id, bytes: blob.size, lines };
+    if (prev && prev !== up.id) { try { await assets.delete(prev); } catch (e) {} }  // 貼り直した古い方を消す
+    els[sid].busy = false;
+    render();
+  } catch (e) {
+    els[sid].busy = false;
+    setPill(sid, "bad", "失敗");
+    const code = e && e.code;
+    const why = code === "too_large" ? "大きすぎます（上限 20 MiB）。"
+      : code === "invalid_request" ? "文字コードが UTF-8 ではないようです。コピーで貼り直してください。"
+      : code === "rate_limited" ? "続けて送りすぎました。少し待ってから貼り直してください。"
+      : code === "not_granted" ? "保存の許可が出ていません。ページの許可を確認してください。"
+      : "保存に失敗しました（" + (code || "不明") + "）。もう一度貼ってください。";
+    setMsg(sid, why, true);
+  }
+}
+
+build();
+render();
+
+(async () => {
+  const note = document.getElementById("note");
+  const conn = document.getElementById("conn");
+  try { [db, assets] = await Promise.all([window.claude.use("db"), window.claude.use("assets")]); }
+  catch (e) { db = null; assets = null; }
+  if (!db || !assets) {
+    conn.textContent = "保存場所なし";
+    note.hidden = false;
+    note.textContent = "このページの保存場所が使えません。claude.ai にログインし、このページの持ち主のアカウントで開くと貼り付けを保存できます。";
+    return;
+  }
+  const timer = setTimeout(() => { conn.textContent = "保存場所の応答待ち（電波を確認してください）"; }, 10000);
+  db.collection("codes").onSnapshot(snap => {
+    if (!snap.metadata || !snap.metadata.fromCache) { clearTimeout(timer); conn.textContent = "保存場所に接続済み"; }
+    for (const d of snap.docs) state[d.id] = d.data();
+    render();
+  }, err => {
+    clearTimeout(timer);
+    conn.textContent = "保存場所の読み込みに失敗（" + (err && err.code || "不明") + "）";
+  });
+})();
+</script>

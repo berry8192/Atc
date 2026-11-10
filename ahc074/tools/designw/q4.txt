@@ -1,0 +1,4 @@
+yl wsh2 1 8 1 16 3.2e7 9.1e6 AHC_WSH=2
+yl wsh25 1 8 1 16 3.2e7 9.1e6 AHC_WSH=2.5
+yl l100 9 16 1 16 3.2e7 9.1e6
+yl wsh3 9 16 1 16 3.2e7 9.1e6 AHC_WSH=3

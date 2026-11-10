@@ -1,0 +1,260 @@
+--- 08y_plan.cc	2026-11-01 16:21:22.441637816 +0900
++++ /tmp/claude-1000/-home-berry-Atc/61ca84e6-abf8-46a7-b10a-503e7be1effc/scratchpad/pinit/z.cc	2026-11-01 17:22:57.251659015 +0900
+@@ -3139,6 +3139,185 @@
+     }
+ };
+ 
++// 08z: 駐車の初期解 (AHC_PINIT=1)。組分けのあと、駐車の焼きなましの前に
++//   (W) rank を固定して、深い窓を rank へ割り当てる (実物の費用で厳密、ハンガリー法 46×46)
++//   (P) 窓の順を固定して、紙を席 (rank, 区間の中の位置) へ割り当てる (ハンガリー法)。席の費用 =
++//       実物の切り詰め (同じブロックの他の 5 枚は今の rank のまま、その紙の rank だけ変えたときのブロックの費用)
++//       + κ × 重さ × 位置の費用 (上 2 枚 0.5、3 枚目から 2,3,…)。各 rank の上 2 席は「その窓で白の紙」「黒の紙」に決め、必ず埋める
++//   を交互に繰り返し、実物の目的が一番良かった形を返す
++namespace PI {
++// 最小費用の割り当て (行 n <= 列 m)。a は (n+1)×(m+1)、1 始まり。返り値 res[i] = 行 i の列 (1 始まり)
++static vector<int> hungarian(const vector<double>& a, int n, int m) {
++    const double INF = 1e18;
++    vector<double> u(n + 1, 0), v(m + 1, 0), minv(m + 1);
++    vector<int> p(m + 1, 0), way(m + 1, 0); vector<char> used(m + 1);
++    for (int i = 1; i <= n; i++) {
++        p[0] = i; int j0 = 0;
++        fill(minv.begin(), minv.end(), INF); fill(used.begin(), used.end(), 0);
++        do {
++            used[j0] = 1; int i0 = p[j0], j1 = 0; double delta = INF;
++            const double* ar = &a[(size_t)i0 * (m + 1)];
++            for (int j = 1; j <= m; j++) if (!used[j]) {
++                double cur = ar[j] - u[i0] - v[j];
++                if (cur < minv[j]) { minv[j] = cur; way[j] = j0; }
++                if (minv[j] < delta) { delta = minv[j]; j1 = j; }
++            }
++            for (int j = 0; j <= m; j++) { if (used[j]) { u[p[j]] += delta; v[j] -= delta; } else minv[j] -= delta; }
++            j0 = j1;
++        } while (p[j0] != 0);
++        do { int j1 = way[j0]; p[j0] = p[j1]; j0 = j1; } while (j0);
++    }
++    vector<int> res(n + 1, 0);
++    for (int j = 1; j <= m; j++) if (p[j]) res[p[j]] = j;
++    return res;
++}
++struct Init {
++    int G, GS, N, NP, S, PAIRE;
++    double KAP, WMISS;
++    const vector<array<uint8_t, 64>>* pat;
++    vector<u64> col;
++    vector<int> rk, wr, rw;
++    static int sOf(int rkx, int r) { return rkx > r ? 1 : (rkx == r ? 2 : 0); }
++    inline double cell(int g, int w, int st) const { int v = SK::tblI[(*pat)[g][w] * SK::P3 + st]; return v == SK::INFI ? G7::INFC : 0.5 * v; }
++    double expoCnt(int n3, int n2, int n1) const {
++        auto Sm = [](int a, int b) { return (double)(a + b - 1) * (b - a) / 2.0; };
++        int n = n3 + n2 + n1;
++        double e = 3 * Sm(0, n3) + 2 * Sm(n3, n3 + n2) + 1 * Sm(n3 + n2, n);
++        if (PAIRE && n >= 2) { auto wAt = [&](int p) { return p < n3 ? 3 : (p < n3 + n2 ? 2 : 1); }; e += 0.5 * wAt(0) - 0.5 * wAt(1); }
++        return e;
++    }
++    int stAt(int g, int r) const { int st = 0; for (int x = 0; x < 6; x++) st += SK::pw3[x] * sOf(rk[6 * g + x], r); return st; }
++    // 実物の目的 (駐車の焼きなましと同じ式。浅い窓は定数なので入れない)
++    double obj(double* oc = nullptr, double* oe = nullptr, int* om = nullptr, int* oo = nullptr) const {
++        double sc = 0, ex = 0; int miss = 0, ord = 0;
++        for (int g = 0; g < G; g++) for (int r = GS; r < N; r++) sc += cell(g, wr[r], stAt(g, r));
++        vector<array<int, 4>> cw(N); vector<array<int, 2>> hc(N);
++        for (int r = 0; r < N; r++) { cw[r] = {0, 0, 0, 0}; hc[r] = {0, 0}; }
++        for (int k = 0; k < NP; k++) { cw[rk[k]][SK::WGT[k % 6]]++; hc[rk[k]][col[k] >> wr[rk[k]] & 1]++; }
++        for (int r = GS; r < N; r++) { ex += expoCnt(cw[r][3], cw[r][2], cw[r][1]); miss += (hc[r][0] == 0) + (hc[r][1] == 0); }
++        for (int g = 0; g < G; g++) for (auto& pr : SK::PAIRS) ord += rk[6 * g + pr[0]] == rk[6 * g + pr[1]];
++        if (oc) *oc = sc; if (oe) *oe = ex; if (om) *om = miss; if (oo) *oo = ord;
++        return sc + KAP * ex + WMISS * miss + G7::INFC * ord;
++    }
++    // (W) 窓の割り当て (rank 固定)
++    void stepW() {
++        int D = N - GS;
++        vector<int> dw; for (int r = GS; r < N; r++) dw.push_back(wr[r]);
++        vector<vector<int>> st(G, vector<int>(N));
++        for (int g = 0; g < G; g++) for (int r = GS; r < N; r++) st[g][r] = stAt(g, r);
++        vector<vector<int>> memr(N); for (int k = 0; k < NP; k++) memr[rk[k]].push_back(k);
++        vector<double> a((size_t)(D + 1) * (D + 1), 0);
++        for (int i = 0; i < D; i++) {
++            int w = dw[i];
++            for (int j = 0; j < D; j++) {
++                int r = GS + j; double c = 0;
++                for (int g = 0; g < G; g++) c += cell(g, w, st[g][r]);
++                int h0 = 0, h1 = 0; for (int k : memr[r]) { if (col[k] >> w & 1) h1++; else h0++; }
++                c += WMISS * ((h0 == 0) + (h1 == 0));
++                a[(size_t)(i + 1) * (D + 1) + j + 1] = c;
++            }
++        }
++        auto res = hungarian(a, D, D);
++        for (int i = 0; i < D; i++) wr[GS + res[i + 1] - 1] = dw[i];
++        for (int r = 0; r < N; r++) rw[wr[r]] = r;
++    }
++    // (P) 紙の席の割り当て (窓の順固定)。indep: 同じブロックの他の紙はどこでも使えるとみなす
++    void stepP(bool indep, double PEN) {
++        int D = N - GS, M = D * S;
++        const double BIG = 1e7, FORCE = 1e5;
++        vector<double> a((size_t)(NP + 1) * (M + 1), 0);
++        vector<double> cr(N);
++        for (int k = 0; k < NP; k++) {
++            int g = k / 6, x = k % 6, wk = SK::WGT[x];
++            // 他の紙の状態 (桁 x を 0 にしたもの)
++            int base[64];
++            for (int r = GS; r < N; r++) {
++                int st = 0;
++                for (int y = 0; y < 6; y++) if (y != x) st += SK::pw3[y] * (indep ? 1 : sOf(rk[6 * g + y], r));
++                base[r] = st;
++            }
++            int pr1 = -1, pr2 = -1;
++            if (!indep) { int c = 0; for (auto& pr : SK::PAIRS) { int o = pr[0] == x ? pr[1] : (pr[1] == x ? pr[0] : -1); if (o >= 0) { (c++ == 0 ? pr1 : pr2) = rk[6 * g + o]; } } }
++            for (int r = GS; r < N; r++) {
++                double c = 0;
++                for (int r2 = GS; r2 < N; r2++) c += cell(g, wr[r2], base[r2] + SK::pw3[x] * sOf(r, r2));
++                if (r == pr1 || r == pr2) c += PEN;
++                cr[r] = c;
++            }
++            double* ar = &a[(size_t)(k + 1) * (M + 1)];
++            for (int r = GS; r < N; r++) {
++                int cl = (int)(col[k] >> wr[r] & 1);
++                for (int i = 0; i < S; i++) {
++                    double v = cr[r] + KAP * wk * (i < 2 ? 0.5 : (double)i);
++                    if (i < 2) v += (cl == i) ? -FORCE : BIG;
++                    ar[(r - GS) * S + i + 1] = v;
++                }
++            }
++        }
++        auto res = hungarian(a, NP, M);
++        for (int k = 0; k < NP; k++) rk[k] = GS + (res[k + 1] - 1) / S;
++    }
++    // (P1) 役 x の 32 枚だけを席へ割り当て直す (他の 160 枚は固定)。同じ役の紙は重さが同じなので、区間の掘り出しは
++    //   「その rank に役 x の紙を何枚足すか」の凸な増え Δ_j で正確。切り詰めも、ブロックの他の 5 枚が固定なので正確。
++    //   色の欠け: 他の紙だけでその rank の窓に色 c が無ければ、色 c の紙だけが座れる席 (−WMISS) を先頭に置く (近似、受けるかは実物で判定)
++    void stepPRole(int x, int SR) {
++        const double BIG = 1e7;
++        int D = N - GS, M = D * SR, wk = SK::WGT[x];
++        vector<array<int, 4>> cw(N); vector<array<int, 2>> hc(N);
++        for (int r = 0; r < N; r++) { cw[r] = {0, 0, 0, 0}; hc[r] = {0, 0}; }
++        for (int k = 0; k < NP; k++) if (k % 6 != x) { cw[rk[k]][SK::WGT[k % 6]]++; hc[rk[k]][col[k] >> wr[rk[k]] & 1]++; }
++        // 席の費用 (色の制限 -1: なし)
++        vector<double> sc(M); vector<int> scol(M);
++        for (int r = GS; r < N; r++) {
++            int c3 = cw[r][3], c2 = cw[r][2], c1 = cw[r][1];
++            auto E = [&](int n) { return expoCnt(c3 + (wk == 3 ? n : 0), c2 + (wk == 2 ? n : 0), c1 + (wk == 1 ? n : 0)); };
++            int j = 0, base = (r - GS) * SR;
++            vector<int> need; for (int c = 0; c < 2; c++) if (hc[r][c] == 0) need.push_back(c);
++            for (int i = 0; i < SR; i++) {
++                double dl = KAP * (E(i + 1) - E(i));
++                int cl = -1;
++                if (j < (int)need.size()) { cl = need[j]; dl -= WMISS; j++; }
++                sc[base + i] = dl; scol[base + i] = cl;
++            }
++        }
++        int n = G;
++        vector<double> a((size_t)(n + 1) * (M + 1), 0);
++        vector<double> cr(N);
++        for (int g = 0; g < G; g++) {
++            int k = 6 * g + x;
++            int bs[64];
++            for (int r = GS; r < N; r++) { int st = 0; for (int y = 0; y < 6; y++) if (y != x) st += SK::pw3[y] * sOf(rk[6 * g + y], r); bs[r] = st; }
++            int pr1 = -1, pr2 = -1, c = 0;
++            for (auto& pr : SK::PAIRS) { int o = pr[0] == x ? pr[1] : (pr[1] == x ? pr[0] : -1); if (o >= 0) { (c++ == 0 ? pr1 : pr2) = rk[6 * g + o]; } }
++            for (int r = GS; r < N; r++) {
++                double v = 0;
++                for (int r2 = GS; r2 < N; r2++) v += cell(g, wr[r2], bs[r2] + SK::pw3[x] * sOf(r, r2));
++                if (r == pr1 || r == pr2) v += G7::INFC;
++                cr[r] = v;
++            }
++            double* ar = &a[(size_t)(g + 1) * (M + 1)];
++            for (int r = GS; r < N; r++) {
++                int cl = (int)(col[k] >> wr[r] & 1);
++                for (int i = 0; i < SR; i++) { int jj = (r - GS) * SR + i; ar[jj + 1] = cr[r] + sc[jj] + (scol[jj] >= 0 && scol[jj] != cl ? BIG : 0); }
++            }
++        }
++        auto res = hungarian(a, n, M);
++        for (int g = 0; g < G; g++) rk[6 * g + x] = GS + (res[g + 1] - 1) / SR;
++    }
++    // 交互に下る: 窓の割り当て → 役 0..5 の割り当て、を良くならなくなるまで (実物の目的で受ける)
++    double descend(int maxRounds, int SR, string* tr = nullptr) {
++        double cur = obj();
++        for (int rd = 0; rd < maxRounds; rd++) {
++            double start = cur;
++            { auto w0 = wr, r0 = rw; stepW(); double v = obj(); if (v < cur - 1e-9) cur = v; else { wr = w0; rw = r0; } }
++            for (int x = 0; x < 6; x++) { auto k0 = rk; stepPRole(x, SR); double v = obj(); if (v < cur - 1e-9) cur = v; else rk = k0; }
++            if (tr) *tr += " " + to_string(cur);
++            if (cur > start - 1e-9) break;
++        }
++        return cur;
++    }
++};
++}  // namespace PI
+ double DENDOVR = -1;  // 08s: 戻す道 (厳密な設計のやり直し) の締め切り
+ vector<PaperDef> designSkew() {
+     using namespace G7;
+@@ -3412,6 +3591,37 @@
+         for (int w = 0; w < N; w++) { int p = 0; for (int t = 0; t < TB; t++) p |= (int)(tgt[grp[g][t]] >> w & 1) << t; patC[g][w] = (uint8_t)p; }
+     };
+     for (int g = 0; g < G; g++) setPat(g);
++    // 08z: 駐車の初期解 (AHC_PINIT=1)。0 なら 08y と同じ (乱数の窓の順・乱数の rank)
++    const int PINIT = (int)envd("AHC_PINIT", 0);
++    if (PINIT) {
++        auto tpi0 = chrono::steady_clock::now();
++        PI::Init I;
++        I.G = G; I.GS = GS; I.N = N; I.NP = NPp; I.S = (int)envd("AHC_PIS", 16); I.PAIRE = (int)envd("AHC_SKPAIR", 1);
++        I.KAP = envd("AHC_GKAPPA", 1.25); I.WMISS = envd("AHC_WMISS", 30.0); I.pat = &patC;
++        I.col.resize(NPp); for (int g = 0; g < G; g++) for (int x = 0; x < MB; x++) I.col[MB * g + x] = tgt[grp[g][SK::CSRC[x]]];
++        I.rk = rk; I.wr = wr; I.rw = rw;
++        const double o0 = I.obj(), PEN = envd("AHC_PIPEN", 1000);
++        const int ROUNDS = (int)envd("AHC_PIR", 4);
++        string trace = to_string(o0);
++        if (PINIT == 1 || PINIT == 3) { I.stepP(true, 0); I.stepW(); trace += " " + to_string(I.obj()); }
++        double best = I.obj(); vector<int> brk = I.rk, bwr = I.wr;
++        if (PINIT == 1) for (int it2 = 0; it2 < ROUNDS; it2++) {
++            I.stepP(false, PEN);
++            double v1 = I.obj(); if (v1 < best) { best = v1; brk = I.rk; bwr = I.wr; }
++            I.stepW();
++            double v2 = I.obj(); if (v2 < best) { best = v2; brk = I.rk; bwr = I.wr; }
++            trace += " " + to_string(v1) + "/" + to_string(v2);
++        }
++        if (PINIT >= 2) { trace += " |"; I.descend((int)envd("AHC_PIDR", 50), (int)envd("AHC_PISR", 8), &trace); best = I.obj(); brk = I.rk; bwr = I.wr; }
++        (void)PEN;
++        rk = brk; wr = bwr; for (int i = 0; i < N; i++) rw[wr[i]] = i;
++        for (auto& v : mem) v.clear();
++        for (int k = 0; k < NPp; k++) mem[rk[k]].push_back(k);
++        if (getenv("AHC_SKSTAT")) {
++            I.rk = rk; I.wr = wr; double sc, ex; int mi, oo; double v = I.obj(&sc, &ex, &mi, &oo);
++            cerr << "SK pinit obj=" << v << " sumC=" << sc << " expo=" << ex << " miss=" << mi << " ordc=" << oo << " time=" << chrono::duration<double>(chrono::steady_clock::now() - tpi0).count() << " trace=" << trace << endl;
++        }
++    }
+     // stR[g][r]: rank r の窓での、ブロック g の紙 6 枚の状態 (使えない 0 / 使える 1 / 駐車窓 2) の 3 進数
+     vector<array<int16_t, 64>> stR(G);
+     auto sOf = [](int rkx, int r) { return rkx > r ? 1 : (rkx == r ? 2 : 0); };
+@@ -3860,7 +4070,33 @@
+             if (nv <= thr) { moveRank(k1, r2); moveRank(k2, r1); curv = objv(); acS[2][1]++; }
+         }
+     }
++    // 08z: 焼きなましの後の仕上げ (AHC_PPOST=1): 窓の割り当て (厳密) と役ごとの 32 枚の割り当て (厳密) を交互に下る
++    if (envd("AHC_PPOST", 0) != 0) {
++        auto tq0 = chrono::steady_clock::now();
++        PI::Init I;
++        I.G = G; I.GS = GS; I.N = N; I.NP = NPp; I.S = 16; I.PAIRE = PAIRE; I.KAP = KAP; I.WMISS = WMISS; I.pat = &patC;
++        I.col = colK; I.rk = rk; I.wr = wr; I.rw = rw;
++        double v0 = I.obj(); string tr;
++        double v1 = I.descend((int)envd("AHC_PIDR", 50), (int)envd("AHC_PISR", 8), &tr);
++        if (v1 < v0 - 1e-9) {
++            rk = I.rk; wr = I.wr; for (int i = 0; i < N; i++) rw[wr[i]] = i;
++            for (auto& v : mem) v.clear();
++            for (int k = 0; k < NPp; k++) mem[rk[k]].push_back(k);
++            for (int g = 0; g < G; g++) buildSt(g);
++            sumC = 0; for (int g = 0; g < G; g++) for (int w = 0; w < N; w++) { cc[g][w] = cellVal(g, w); sumC += cc[g][w]; }
++            ordc = 0; for (int g = 0; g < G; g++) ordc += ordB(g);
++            memset(cntW, 0, sizeof(cntW)); memset(hasC, 0, sizeof(hasC));
++            for (int k = 0; k < NPp; k++) { cntW[rk[k]][SK::WGT[k % MB]]++; hasC[rk[k]][colAtPark(k)]++; }
++            expo = 0; missing = 0; for (int r = 0; r < N; r++) { expo += expoR(r); missing += missR(r); }
++            for (int g = 0; g < G; g++) { for (int x = 0; x < MB; x++) { Ar[g][x].fill(0); Br[g][x].fill(0); } for (int r = GS; r < N; r++) fixRank(g, r); }
++            memset(blkM, 0, sizeof(blkM)); memset(cntRB, 0, sizeof(cntRB));
++            for (int k = 0; k < NPp; k++) { int r = rk[k], g = k / MB; if (cntRB[r][g]++ == 0) blkM[r] |= 1u << g; }
++            curv = objv();
++        }
++        if (getenv("AHC_SKSTAT")) cerr << "SK ppost " << v0 << " -> " << v1 << " time=" << chrono::duration<double>(chrono::steady_clock::now() - tq0).count() << " tr=" << tr << endl;
++    }
+     const double tPend = since0();
++    if (getenv("AHC_SKSTAT")) { double sh = 0; for (int g = 0; g < G; g++) for (int w = 0; w < N; w++) if (rw[w] < GS) sh += cc[g][w]; cerr << "SK parkObj=" << curv - sh << " sumC=" << sumC - sh << " expo=" << expo << " miss=" << missing << " ordc=" << ordc << endl; }
+     if (getenv("AHC_SKCHECK") && SKFAST) {
+         int bad = 0;
+         for (int g = 0; g < G; g++) {
